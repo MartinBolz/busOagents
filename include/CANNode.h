@@ -66,11 +66,19 @@ class CANNode{
 	protected:
 	//this creates a message frame and sends it onto the bus, if the bus is busy then the frame will be queued and sent when the bus is free.
 	void create_frame(int target, CANFrame::MsgType msgType, int taskId, const std::string& data);
-	
+
+	//called from a worker thread when this node's async work finished;
+	//asks the bus to schedule handle_async_completion() on the bus thread.
+	void signal_async_ready();
+
 	private:
 
 	//Connect bus is called only inside of CANBUS obj when the CANBUS::connect_node()node is called.
 	void connectBus(CANBus* bus);
+
+	//bus-thread callback for async work this node scheduled; the base
+	//node has no async work, children (AgentNode) override it.
+	virtual void handle_async_completion();
 
 	int id;	
 	CANBus* bus;

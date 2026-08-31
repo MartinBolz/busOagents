@@ -1,9 +1,14 @@
 #ifndef CANBUS_H
 #define CANBUS_H
 
-#include <string>
-#include <vector>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <queue>
+#include <string>
+#include <thread>
+#include <vector>
 
 #include "CANFrame.h"
 
@@ -53,6 +58,23 @@ class CANBus{
 	//advances the simulation by one bus phase
 	void tick();
 
+	//starts the always-on bus thread (event-driven: sleeps until work
+	//arrives). No-op if already running. Do not mix with manual tick().
+	void start();
+
+	//signals the bus thread to finish and joins it. Idempotent; also run
+	//by the destructor. Frames still queued when stop() runs are dropped.
+	void stop();
+
+	//true while the bus thread is running
+	bool isRunning() const;
+
+	//thread-safe: called from worker threads when a node's async work is
+	//done; the bus thread will call that node's handle_async_completion().
+	void post_ready(CANNode* node);
+
+	~CANBus();
+
 
 	private:
 
@@ -62,13 +84,24 @@ class CANBus{
 
 	std::string printState() const;
 
+	//the always-on loop body run by busThread
+	void run_loop();
+
 	//all of the nodes connected to the CANBUS
 	std::vector<CANNode *> connectedNodes;
 
 	//arbitration is solved by the inverted < between MsgTypes in a Frame
 	std::priority_queue<CANFrame> arbitration;
-	
-	BusState myState = BusState::Idle;
+
+	//guards arbitration, readyNodes and stopping; busCv wakes the loop
+	mutable std::mutex busMutex;
+	std::condition_variable busCv;
+	std::deque<CANNode*> readyNodes;
+	std::thread busThread;
+	bool stopping = false;
+	std::atomic<bool> threadRunning{false};
+
+	std::atomic<BusState> myState{BusState::Idle};
 	std::string BusName;
 };
 
