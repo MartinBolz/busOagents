@@ -36,6 +36,21 @@ extern "C" void handle_sigint(int){
     g_interrupted.store(true);
 }
 
+// Sees every frame on the bus; flips when the demo's result is delivered,
+// so the wait loop below cannot miss a fast Working->Idle transition.
+class DemoResultWatcher : public CANNode {
+public:
+    DemoResultWatcher() : CANNode(998, "ResultWatcher") {}
+
+    void receive_frame(const CANFrame& frame) override {
+        if (frame.identifier == CANFrame::MsgType::AgentResult) {
+            gotResult.store(true);
+        }
+    }
+
+    std::atomic<bool> gotResult{false};
+};
+
 // Runs when LLM_BASE_URL/LLM_MODEL are configured: the always-on bus
 // thread routes one real task end to end — no manual tick() anywhere.
 // Ctrl-C stops the demo cleanly at any point.
@@ -48,10 +63,12 @@ int run_llm_demo(std::shared_ptr<const LLMClient> llm) {
     AgentNode worker(1, "Worker Agent", llm, &pool);
     AgentNode human(2, "Human User");
     LoggerNode logger(100, "Logger");
+    DemoResultWatcher watcher;
 
     bus.connect_node(&worker);
     bus.connect_node(&human);
     bus.connect_node(&logger);
+    bus.connect_node(&watcher);
 
     print_test("LIVE LLM DEMO: ALWAYS-ON BUS, ONE TASK (CTRL-C TO STOP)");
 
@@ -63,14 +80,10 @@ int run_llm_demo(std::shared_ptr<const LLMClient> llm) {
 
     // Wait for the worker to pick the task up and finish it (or Ctrl-C /
     // a 90s safety deadline, comfortably above any configured timeout).
-    bool sawWorking = false;
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(90);
-    while (!g_interrupted.load() &&
+    while (!g_interrupted.load() && !watcher.gotResult.load() &&
            std::chrono::steady_clock::now() < deadline) {
-        const AgentNode::NodeState state = worker.state();
-        if (state == AgentNode::NodeState::Working) sawWorking = true;
-        if (sawWorking && state == AgentNode::NodeState::Idle) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     // Let the result frame reach the requester before shutting down.
