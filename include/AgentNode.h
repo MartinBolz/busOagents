@@ -2,11 +2,16 @@
 #define AGENTNODE_H
 
 #include "CANNode.h"
+#include "LLMClient.h"
+#include <memory>
 #include <queue>
 
 class AgentNode : public CANNode {
 public:
-    AgentNode(int id, const std::string& name);
+    // llm may be null: the agent then routes and queues tasks but does not
+    // execute them (offline mode — used by the stress test and old demo).
+    AgentNode(int id, const std::string& name,
+              std::shared_ptr<const LLMClient> llm = nullptr);
 
     // Creates and submits a NewTask frame for another agent.
     // target: ID of the agent receiving the task.
@@ -43,12 +48,25 @@ public:
 		Completed //current task completed waiting next task
 	};
 
-
+    // Current lifecycle state, exposed for tests and monitoring.
+    NodeState state() const;
 
 private:
-    //this is not implemented but it will change the nodes state
-    //probably also will reset the agent
-    //and send a frame to the assigner of the task with a report message
+    // Runs the active task through the LLM, reports the result to the
+    // task's sender, then completes and iteratively drains the queue.
+    void executeCurrentTask();
+
+    // Moves the agent from Idle to Working on the task carried by the frame.
+    void startTask(const CANFrame& frame);
+
+    std::shared_ptr<const LLMClient> llm;
+
+    // Who assigned the active task; AgentResult frames go back to them.
+    int currentTaskSender = -1;
+
+    // Logs completion and resets the agent; the result frame for the
+    // just-finished task is emitted by the caller, executeCurrentTask,
+    // which also drives the next queued task.
     void completeCurrentTask();
 
     //these handles are for reacting to a frame and to are dispatched by process frame!
@@ -68,8 +86,8 @@ private:
     //returns the nextTaskId by incrementing when a new task is called
     int nextTask();
 
-    //not implemented yet
-    //this is ran after a stopping event or when a completed event happens
+    // Pops the next queued task and begins it when the agent is idle;
+    // run after a stopping event or when a completed event happens.
     void runNextTask();
 
     //this resets the agent to the default keeps its taskQueue

@@ -8,7 +8,13 @@
 #include "../include/CANFrame.h"
 #include "../include/AgentNode.h"
 
-AgentNode::AgentNode(int id, const std::string& name): CANNode(id, name){} // Call the base class constructor
+AgentNode::AgentNode(int id, const std::string& name,
+                     std::shared_ptr<const LLMClient> llm)
+    : CANNode(id, name), llm(std::move(llm)) {}
+
+AgentNode::NodeState AgentNode::state() const {
+    return currentState;
+}
 
 //sending new task to an a target on the bus
 int AgentNode::new_task(int target, const std::string& prompt) {
@@ -20,20 +26,30 @@ int AgentNode::new_task(int target, const std::string& prompt) {
     return taskID;
 }
 
+//moves the agent from Idle to Working on the task carried by the frame
+void AgentNode::startTask(const CANFrame& frame){
+    currentState = NodeState::Working;
+
+    currentTaskID = frame.task_id;
+    currentPrompt = frame.prompt;
+    currentTaskSender = frame.sender;
+
+    std::cout << getName()
+    << " now exececuting "
+    << currentTaskID
+    << " : "
+    << currentPrompt << std::endl;
+}
+
 //processing and changes internal states of the agent like TaskID and the prompt
 //this updates the state of the agent and runs the next task
 void AgentNode::handle_new_task(const CANFrame& frame){
     if (currentState == NodeState::Idle){
-        currentState = NodeState::Working;
+        startTask(frame);
 
-        currentTaskID = frame.task_id;
-        currentPrompt = frame.prompt;
-
-        std::cout << getName() 
-        << " now exececuting " 
-        << currentTaskID 
-        << " : " 
-        << currentPrompt << std::endl;
+        if (llm) {
+            executeCurrentTask();
+        }
         return;
     }
     
@@ -49,6 +65,7 @@ void AgentNode::handle_new_task(const CANFrame& frame){
 void AgentNode::resetAgent(){
     currentPrompt = "";
     currentTaskID = -1;
+    currentTaskSender = -1;
     currentState = NodeState::Idle;
 
 }
@@ -190,7 +207,37 @@ void AgentNode::completeCurrentTask() {
               << std::endl;
 
     resetAgent();
-    runNextTask();
+}
+
+//runs the active task against the configured model, sends the result back
+//to whoever assigned the task, then completes and drains the queue.
+//Synchronous by design for v1: the run-loop issue (#2) makes this async.
+//The drain is a loop, not recursion: recursing through runNextTask ->
+//handle_new_task would grow the stack by one frame per queued task.
+void AgentNode::executeCurrentTask() {
+    while (currentState == NodeState::Working) {
+        LLMClient::Result result = llm->complete(currentPrompt);
+
+        if (result.ok) {
+            create_frame(currentTaskSender, CANFrame::MsgType::AgentResult,
+                         currentTaskID, result.content);
+            completeCurrentTask();
+        } else {
+            std::cout << getName() << " task " << currentTaskID
+                      << " failed: " << result.error << std::endl;
+            create_frame(currentTaskSender, CANFrame::MsgType::AgentResult,
+                         currentTaskID, "[error] " + result.error);
+            // One bad task must not brick the agent: recover and keep going.
+            resetAgent();
+        }
+
+        if (taskqueue.empty()) {
+            break;
+        }
+        CANFrame nextFrame = taskqueue.front();
+        taskqueue.pop();
+        startTask(nextFrame);
+    }
 }
 
 
@@ -225,7 +272,9 @@ void AgentNode::process_frame(const CANFrame& frame){
             break;
         
         case CANFrame::MsgType::AgentResult:
-            std::cout << "\t Agent results not implemented yet: but it will return what the agent did researched/solved/planned ect..." << std::endl;
+            std::cout << getName() << " received result for task "
+                      << frame.task_id << " from agent " << frame.sender
+                      << ":\n\t" << frame.prompt << std::endl;
             break;
         
         case CANFrame::MsgType::nullMsg:
