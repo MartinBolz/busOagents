@@ -1,10 +1,14 @@
 #include <iostream>
 #include <chrono>
 #include <string>
+#include <cstdlib>
+#include <memory>
 
 #include "../include/CANBus.h"
 #include "../include/AgentNode.h"
 #include "../include/LoggerNode.h"
+#include "../include/LLMConfig.h"
+#include "../include/LLMClient.h"
 
 void run_bus_cycle(CANBus& bus) {
     // Tick 1: arbitrate and broadcast one frame.
@@ -20,7 +24,48 @@ void print_test(const std::string& testName) {
     std::cout << "========================================\n";
 }
 
+// Runs when LLM_BASE_URL/LLM_MODEL are configured: one real task makes the
+// full round trip prompt -> model -> AgentResult back to the requester.
+int run_llm_demo(std::shared_ptr<const LLMClient> llm) {
+    CANBus bus("LiveBus");
+
+    AgentNode worker(1, "Worker Agent", llm);
+    AgentNode human(2, "Human User");
+    LoggerNode logger(100, "Logger");
+
+    bus.connect_node(&worker);
+    bus.connect_node(&human);
+    bus.connect_node(&logger);
+
+    print_test("LIVE LLM DEMO: HUMAN SENDS ONE TASK TO WORKER");
+
+    human.new_task(
+        worker.getID(),
+        "In one short sentence, say something interesting about beer."
+    );
+
+    // Enough ticks to deliver the task, execute it, and deliver the result.
+    for (int i = 0; i < 10; ++i) {
+        bus.tick();
+    }
+
+    print_test("LIVE DEMO COMPLETE");
+    return 0;
+}
+
 int main() {
+    LLMConfigResult llmConfig = load_llm_config_from_env();
+    if (!llmConfig.error.empty()) {
+        std::cerr << "LLM configuration error: " << llmConfig.error << '\n'
+                  << "Set LLM_BASE_URL and LLM_MODEL together, or unset both "
+                  << "to run the offline demo.\n";
+        return 1;
+    }
+    if (llmConfig.config) {
+        auto llm = std::make_shared<const LLMClient>(*llmConfig.config);
+        return run_llm_demo(llm);
+    }
+
     CANBus bus("MainBus");
 
     AgentNode agent1(1, "Agent One");
