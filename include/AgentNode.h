@@ -3,15 +3,25 @@
 
 #include "CANNode.h"
 #include "LLMClient.h"
+#include <atomic>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <queue>
+#include <utility>
+
+class ThreadPool;
 
 class AgentNode : public CANNode {
 public:
     // llm may be null: the agent then routes and queues tasks but does not
     // execute them (offline mode — used by the stress test and old demo).
+    // pool may be null: with an llm but no pool, execution is synchronous
+    // (v1 behavior). With both, the model call runs on a pool worker and
+    // the bus thread stays free.
     AgentNode(int id, const std::string& name,
-              std::shared_ptr<const LLMClient> llm = nullptr);
+              std::shared_ptr<const LLMClient> llm = nullptr,
+              ThreadPool* pool = nullptr);
 
     // Creates and submits a NewTask frame for another agent.
     // target: ID of the agent receiving the task.
@@ -96,8 +106,31 @@ private:
     //this resets the agent to the default with empty taskQueue only called my emergency stop
     void emegencyResetAgent();
 
+    // Hands the active task to the worker pool; the completion returns on
+    // the bus thread via handle_async_completion().
+    void dispatchAsyncTask();
+
+    // Worker-thread side: parks the finished result and pokes the bus.
+    void deliver_async_result(LLMClient::Result result, int generation);
+
+    // Bus-thread side: consumes parked results, reports them to the
+    // requester, and starts the next queued task.
+    void handle_async_completion() override;
+
+    // Non-owning; outlives this agent's in-flight jobs by the shutdown
+    // order rule: pool.shutdown() runs before agents are destroyed.
+    ThreadPool* pool = nullptr;
+
+    // Bumped by resetAgent() on the bus thread; a completion stamped with
+    // an older generation belongs to a stopped task and is discarded.
+    int taskGeneration = 0;
+
+    // Guards `completions` — the only agent state a worker thread touches.
+    std::mutex completionMutex;
+    std::deque<std::pair<int, LLMClient::Result>> completions;
+
     //used for keeping state
-    NodeState currentState = NodeState::Idle;
+    std::atomic<NodeState> currentState{NodeState::Idle};
 
     //currentTaskID gets assigned when it receives a task
     int currentTaskID = -1;

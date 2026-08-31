@@ -2,15 +2,17 @@
 #include <vector>
 #include <iostream>
 #include <queue>
+#include <utility>
 
 #include "../include/CANBus.h"
 #include "../include/CANNode.h"
 #include "../include/CANFrame.h"
 #include "../include/AgentNode.h"
+#include "../include/ThreadPool.h"
 
 AgentNode::AgentNode(int id, const std::string& name,
-                     std::shared_ptr<const LLMClient> llm)
-    : CANNode(id, name), llm(std::move(llm)) {}
+                     std::shared_ptr<const LLMClient> llm, ThreadPool* pool)
+    : CANNode(id, name), llm(std::move(llm)), pool(pool) {}
 
 AgentNode::NodeState AgentNode::state() const {
     return currentState;
@@ -46,8 +48,9 @@ void AgentNode::startTask(const CANFrame& frame){
 void AgentNode::handle_new_task(const CANFrame& frame){
     if (currentState == NodeState::Idle){
         startTask(frame);
-
-        if (llm) {
+        if (llm && pool){
+            dispatchAsyncTask();
+        } else if (llm){
             executeCurrentTask();
         }
         return;
@@ -67,7 +70,7 @@ void AgentNode::resetAgent(){
     currentTaskID = -1;
     currentTaskSender = -1;
     currentState = NodeState::Idle;
-
+    ++taskGeneration;  // invalidates any model call still in flight
 }
 
 //this resets the agent to the default with empty taskQueue only called my emergency stop
@@ -237,6 +240,69 @@ void AgentNode::executeCurrentTask() {
         CANFrame nextFrame = taskqueue.front();
         taskqueue.pop();
         startTask(nextFrame);
+    }
+}
+
+//Hands the active task to the worker pool and returns at once; the bus
+//thread stays free while the model call runs. The generation stamp lets a
+//stop that lands mid-call invalidate the result.
+void AgentNode::dispatchAsyncTask(){
+    const int generation = taskGeneration;
+    const std::string prompt = currentPrompt;
+    const std::shared_ptr<const LLMClient> client = llm;
+    pool->enqueue([this, client, prompt, generation]{
+        LLMClient::Result result = client->complete(prompt);
+        deliver_async_result(std::move(result), generation);
+    });
+}
+
+//Runs on a pool worker: the ONLY agent state it touches is the mutex-
+//guarded completion deque; everything else belongs to the bus thread.
+void AgentNode::deliver_async_result(LLMClient::Result result, int generation){
+    {
+        std::lock_guard<std::mutex> lock(completionMutex);
+        completions.emplace_back(generation, std::move(result));
+    }
+    signal_async_ready();
+}
+
+//Runs on the bus thread: report each parked result to its requester —
+//unless the task was stopped while the call was in flight (stale
+//generation), in which case the result is discarded.
+void AgentNode::handle_async_completion(){
+    while (true){
+        int generation = -1;
+        LLMClient::Result result;
+        {
+            std::lock_guard<std::mutex> lock(completionMutex);
+            if (completions.empty()){
+                return;
+            }
+            generation = completions.front().first;
+            result = std::move(completions.front().second);
+            completions.pop_front();
+        }
+
+        if (generation != taskGeneration ||
+            currentState != NodeState::Working){
+            std::cout << getName()
+                      << " discarded a result for a stopped task" << std::endl;
+            continue;
+        }
+
+        if (result.ok){
+            create_frame(currentTaskSender, CANFrame::MsgType::AgentResult,
+                         currentTaskID, result.content);
+            completeCurrentTask();
+        } else {
+            std::cout << getName() << " task " << currentTaskID
+                      << " failed: " << result.error << std::endl;
+            create_frame(currentTaskSender, CANFrame::MsgType::AgentResult,
+                         currentTaskID, "[error] " + result.error);
+            resetAgent();
+        }
+
+        runNextTask();  // Idle now; starts (and dispatches) the next queued task
     }
 }
 

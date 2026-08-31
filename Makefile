@@ -41,7 +41,7 @@ CLIENT_TEST_OBJECTS = $(BUILD_DIR)/llm_client_test.o $(BUILD_DIR)/LLMClient.o
 TASK_LOOP_TEST_TARGET = task_loop_test
 TASK_LOOP_TEST_OBJECTS = $(BUILD_DIR)/task_loop_test.o $(BUILD_DIR)/AgentNode.o \
                          $(BUILD_DIR)/CANNode.o $(BUILD_DIR)/CANBus.o \
-                         $(BUILD_DIR)/LLMClient.o
+                         $(BUILD_DIR)/LLMClient.o $(BUILD_DIR)/ThreadPool.o
 
 BUS_THREAD_TEST_TARGET = bus_thread_test
 BUS_THREAD_TEST_OBJECTS = $(BUILD_DIR)/bus_thread_test.o $(BUILD_DIR)/CANNode.o \
@@ -50,6 +50,11 @@ BUS_THREAD_TEST_OBJECTS = $(BUILD_DIR)/bus_thread_test.o $(BUILD_DIR)/CANNode.o 
 THREAD_POOL_TEST_TARGET = thread_pool_test
 THREAD_POOL_TEST_OBJECTS = $(BUILD_DIR)/thread_pool_test.o $(BUILD_DIR)/ThreadPool.o
 
+ASYNC_AGENT_TEST_TARGET = async_agent_test
+ASYNC_AGENT_TEST_OBJECTS = $(BUILD_DIR)/async_agent_test.o $(BUILD_DIR)/AgentNode.o \
+                           $(BUILD_DIR)/CANNode.o $(BUILD_DIR)/CANBus.o \
+                           $(BUILD_DIR)/LLMClient.o $(BUILD_DIR)/ThreadPool.o
+
 # Objects
 OBJECTS = $(patsubst $(SRC_DIR)/%.cpp,$(BUILD_DIR)/%.o,$(SOURCES))
 STRESS_OBJECTS = $(patsubst $(TESTS_DIR)/%.cpp,$(BUILD_DIR)/%.o,$(filter $(TESTS_DIR)/%.cpp,$(STRESS_SOURCES))) \
@@ -57,11 +62,11 @@ STRESS_OBJECTS = $(patsubst $(TESTS_DIR)/%.cpp,$(BUILD_DIR)/%.o,$(filter $(TESTS
 
 # Compiler-generated header dependency files. These ensure that changing a
 # header rebuilds every object file that includes it.
-DEPS = $(sort $(OBJECTS:.o=.d) $(STRESS_OBJECTS:.o=.d) $(CONFIG_TEST_OBJECTS:.o=.d) $(CLIENT_TEST_OBJECTS:.o=.d) $(TASK_LOOP_TEST_OBJECTS:.o=.d) $(BUS_THREAD_TEST_OBJECTS:.o=.d) $(THREAD_POOL_TEST_OBJECTS:.o=.d))
+DEPS = $(sort $(OBJECTS:.o=.d) $(STRESS_OBJECTS:.o=.d) $(CONFIG_TEST_OBJECTS:.o=.d) $(CLIENT_TEST_OBJECTS:.o=.d) $(TASK_LOOP_TEST_OBJECTS:.o=.d) $(BUS_THREAD_TEST_OBJECTS:.o=.d) $(THREAD_POOL_TEST_OBJECTS:.o=.d) $(ASYNC_AGENT_TEST_OBJECTS:.o=.d))
 
 .PHONY: all directories clean run run_stress test
 
-all: directories $(TARGET) $(STRESS_TARGET) $(CONFIG_TEST_TARGET) $(CLIENT_TEST_TARGET) $(TASK_LOOP_TEST_TARGET) $(BUS_THREAD_TEST_TARGET) $(THREAD_POOL_TEST_TARGET)
+all: directories $(TARGET) $(STRESS_TARGET) $(CONFIG_TEST_TARGET) $(CLIENT_TEST_TARGET) $(TASK_LOOP_TEST_TARGET) $(BUS_THREAD_TEST_TARGET) $(THREAD_POOL_TEST_TARGET) $(ASYNC_AGENT_TEST_TARGET)
 
 directories:
 	@mkdir -p $(BUILD_DIR) logs
@@ -87,8 +92,11 @@ $(BUS_THREAD_TEST_TARGET): directories $(BUS_THREAD_TEST_OBJECTS)
 $(THREAD_POOL_TEST_TARGET): directories $(THREAD_POOL_TEST_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(THREAD_POOL_TEST_OBJECTS) -o $(THREAD_POOL_TEST_TARGET) $(LDLIBS)
 
-test: $(CONFIG_TEST_TARGET) $(CLIENT_TEST_TARGET) $(TASK_LOOP_TEST_TARGET) $(BUS_THREAD_TEST_TARGET) $(THREAD_POOL_TEST_TARGET)
-	./$(CONFIG_TEST_TARGET) && ./$(CLIENT_TEST_TARGET) && ./$(TASK_LOOP_TEST_TARGET) && ./$(BUS_THREAD_TEST_TARGET) && ./$(THREAD_POOL_TEST_TARGET)
+$(ASYNC_AGENT_TEST_TARGET): directories $(ASYNC_AGENT_TEST_OBJECTS)
+	$(CXX) $(CXXFLAGS) $(ASYNC_AGENT_TEST_OBJECTS) -o $(ASYNC_AGENT_TEST_TARGET) $(LDLIBS)
+
+test: $(CONFIG_TEST_TARGET) $(CLIENT_TEST_TARGET) $(TASK_LOOP_TEST_TARGET) $(BUS_THREAD_TEST_TARGET) $(THREAD_POOL_TEST_TARGET) $(ASYNC_AGENT_TEST_TARGET)
+	./$(CONFIG_TEST_TARGET) && ./$(CLIENT_TEST_TARGET) && ./$(TASK_LOOP_TEST_TARGET) && ./$(BUS_THREAD_TEST_TARGET) && ./$(THREAD_POOL_TEST_TARGET) && ./$(ASYNC_AGENT_TEST_TARGET)
 
 # Compile src/ files
 $(BUILD_DIR)/%.o: $(SRC_DIR)/%.cpp | directories
@@ -102,7 +110,8 @@ clean:
 	rm -f $(BUILD_DIR)/*.o $(BUILD_DIR)/*.d $(BUILD_DIR)/*.csv \
 	      $(BUILD_DIR)/orchestration $(BUILD_DIR)/stress_test \
 	      $(TARGET) $(STRESS_TARGET) $(CONFIG_TEST_TARGET) $(CLIENT_TEST_TARGET) \
-	      $(TASK_LOOP_TEST_TARGET) $(BUS_THREAD_TEST_TARGET) $(THREAD_POOL_TEST_TARGET)
+	      $(TASK_LOOP_TEST_TARGET) $(BUS_THREAD_TEST_TARGET) $(THREAD_POOL_TEST_TARGET) \
+	      $(ASYNC_AGENT_TEST_TARGET)
 
 run: $(TARGET)
 	./$(TARGET)
