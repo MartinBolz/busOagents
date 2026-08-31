@@ -2,11 +2,16 @@
 #define AGENTNODE_H
 
 #include "CANNode.h"
+#include "LLMClient.h"
+#include <memory>
 #include <queue>
 
 class AgentNode : public CANNode {
 public:
-    AgentNode(int id, const std::string& name);
+    // llm may be null: the agent then routes and queues tasks but does not
+    // execute them (offline mode — used by the stress test and old demo).
+    AgentNode(int id, const std::string& name,
+              std::shared_ptr<const LLMClient> llm = nullptr);
 
     // Creates and submits a NewTask frame for another agent.
     // target: ID of the agent receiving the task.
@@ -43,9 +48,19 @@ public:
 		Completed //current task completed waiting next task
 	};
 
-
+    // Current lifecycle state, exposed for tests and monitoring.
+    NodeState state() const;
 
 private:
+    // Runs the active task through the LLM, reports the result to the
+    // task's sender, then completes and moves to the next queued task.
+    void executeCurrentTask();
+
+    std::shared_ptr<const LLMClient> llm;
+
+    // Who assigned the active task; AgentResult frames go back to them.
+    int currentTaskSender = -1;
+
     //this is not implemented but it will change the nodes state
     //probably also will reset the agent
     //and send a frame to the assigner of the task with a report message

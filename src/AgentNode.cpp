@@ -8,7 +8,13 @@
 #include "../include/CANFrame.h"
 #include "../include/AgentNode.h"
 
-AgentNode::AgentNode(int id, const std::string& name): CANNode(id, name){} // Call the base class constructor
+AgentNode::AgentNode(int id, const std::string& name,
+                     std::shared_ptr<const LLMClient> llm)
+    : CANNode(id, name), llm(std::move(llm)) {}
+
+AgentNode::NodeState AgentNode::state() const {
+    return currentState;
+}
 
 //sending new task to an a target on the bus
 int AgentNode::new_task(int target, const std::string& prompt) {
@@ -28,12 +34,17 @@ void AgentNode::handle_new_task(const CANFrame& frame){
 
         currentTaskID = frame.task_id;
         currentPrompt = frame.prompt;
+        currentTaskSender = frame.sender;
 
-        std::cout << getName() 
-        << " now exececuting " 
-        << currentTaskID 
-        << " : " 
+        std::cout << getName()
+        << " now exececuting "
+        << currentTaskID
+        << " : "
         << currentPrompt << std::endl;
+
+        if (llm) {
+            executeCurrentTask();
+        }
         return;
     }
     
@@ -49,6 +60,7 @@ void AgentNode::handle_new_task(const CANFrame& frame){
 void AgentNode::resetAgent(){
     currentPrompt = "";
     currentTaskID = -1;
+    currentTaskSender = -1;
     currentState = NodeState::Idle;
 
 }
@@ -193,6 +205,29 @@ void AgentNode::completeCurrentTask() {
     runNextTask();
 }
 
+//runs the active task against the configured model, sends the result back
+//to whoever assigned the task, then completes and drains the queue.
+//Synchronous by design for v1: the run-loop issue (#2) makes this async.
+void AgentNode::executeCurrentTask() {
+    LLMClient::Result result = llm->complete(currentPrompt);
+
+    if (result.ok) {
+        create_frame(currentTaskSender, CANFrame::MsgType::AgentResult,
+                     currentTaskID, result.content);
+        completeCurrentTask();
+        return;
+    }
+
+    currentState = NodeState::Error;
+    std::cout << getName() << " task " << currentTaskID
+              << " failed: " << result.error << std::endl;
+    create_frame(currentTaskSender, CANFrame::MsgType::AgentResult,
+                 currentTaskID, "[error] " + result.error);
+    // One bad task must not brick the agent: recover and keep going.
+    resetAgent();
+    runNextTask();
+}
+
 
 //process frame rejects messages that are not designated for the AgentNode instance
 void AgentNode::process_frame(const CANFrame& frame){
@@ -225,7 +260,9 @@ void AgentNode::process_frame(const CANFrame& frame){
             break;
         
         case CANFrame::MsgType::AgentResult:
-            std::cout << "\t Agent results not implemented yet: but it will return what the agent did researched/solved/planned ect..." << std::endl;
+            std::cout << getName() << " received result for task "
+                      << frame.task_id << " from agent " << frame.sender
+                      << ":\n\t" << frame.prompt << std::endl;
             break;
         
         case CANFrame::MsgType::nullMsg:
