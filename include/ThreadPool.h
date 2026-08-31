@@ -1,0 +1,43 @@
+#ifndef THREADPOOL_H
+#define THREADPOOL_H
+
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+/*
+Fixed-size worker pool for blocking work (the LLM HTTP calls), so the bus
+thread never blocks on the network.
+
+Shutdown semantics: jobs already running finish; jobs still queued are
+discarded; enqueue() after shutdown is a silent no-op. shutdown() must run
+before any object captured by a queued job is destroyed.
+*/
+class ThreadPool {
+public:
+    explicit ThreadPool(std::size_t threadCount);
+    ~ThreadPool();
+
+    ThreadPool(const ThreadPool&) = delete;
+    ThreadPool& operator=(const ThreadPool&) = delete;
+
+    //thread-safe; discarded if shutdown has started
+    void enqueue(std::function<void()> job);
+
+    //idempotent: finish in-flight jobs, drop queued ones, join all workers
+    void shutdown();
+
+private:
+    void worker_loop();
+
+    std::vector<std::thread> workers;
+    std::deque<std::function<void()>> jobs;
+    std::mutex poolMutex;
+    std::condition_variable poolCv;
+    bool stopping = false;
+};
+
+#endif
