@@ -81,6 +81,28 @@ int main() {
         CHECK(!r.error.empty());
     }
 
+    // Out-of-range timeout is an error, not silently clamped to LONG_MAX.
+    clear_env();
+    setenv("LLM_BASE_URL", "http://localhost:11434/v1", 1);
+    setenv("LLM_MODEL", "llama3.1:8b", 1);
+    setenv("LLM_TIMEOUT_MS", "99999999999999999999999", 1);
+    {
+        LLMConfigResult r = load_llm_config_from_env();
+        CHECK(!r.config.has_value());
+        CHECK(!r.error.empty());
+    }
+
+    // A base URL that is only slashes normalizes to empty: startup error,
+    // not a config whose every request would hit "/chat/completions".
+    clear_env();
+    setenv("LLM_BASE_URL", "/", 1);
+    setenv("LLM_MODEL", "llama3.1:8b", 1);
+    {
+        LLMConfigResult r = load_llm_config_from_env();
+        CHECK(!r.config.has_value());
+        CHECK(!r.error.empty());
+    }
+
     if (failures == 0) {
         std::printf("llm_config_test: all checks passed\n");
     }

@@ -53,16 +53,20 @@ public:
 
 private:
     // Runs the active task through the LLM, reports the result to the
-    // task's sender, then completes and moves to the next queued task.
+    // task's sender, then completes and iteratively drains the queue.
     void executeCurrentTask();
+
+    // Moves the agent from Idle to Working on the task carried by the frame.
+    void startTask(const CANFrame& frame);
 
     std::shared_ptr<const LLMClient> llm;
 
     // Who assigned the active task; AgentResult frames go back to them.
     int currentTaskSender = -1;
 
-    // Resets the agent and starts the next queued task; the result frame
-    // for the just-finished task is emitted by the caller, executeCurrentTask.
+    // Logs completion and resets the agent; the result frame for the
+    // just-finished task is emitted by the caller, executeCurrentTask,
+    // which also drives the next queued task.
     void completeCurrentTask();
 
     //these handles are for reacting to a frame and to are dispatched by process frame!

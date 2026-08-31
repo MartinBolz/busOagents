@@ -31,10 +31,16 @@ void ensure_curl_initialized() {
 }
 
 // libcurl hands the response body to us in chunks; append them to the
-// std::string passed via userdata.
+// std::string passed via userdata. Exceptions must never unwind through
+// libcurl's C frames (that is undefined behavior), so an allocation failure
+// is reported as a short count, which makes curl abort with a write error.
 size_t write_body(char* data, size_t size, size_t nmemb, void* userdata) {
     auto* out = static_cast<std::string*>(userdata);
-    out->append(data, size * nmemb);
+    try {
+        out->append(data, size * nmemb);
+    } catch (...) {
+        return 0;
+    }
     return size * nmemb;
 }
 
@@ -120,9 +126,22 @@ LLMClient::Result LLMClient::complete(const std::string& prompt) const {
 
     CurlHeaderList headers(
         curl_slist_append(nullptr, "Content-Type: application/json"));
+    if (!headers) {
+        result.error = "failed to build request headers";
+        return result;
+    }
     if (!config_.api_key.empty()) {
         const std::string auth = "Authorization: Bearer " + config_.api_key;
-        headers.reset(curl_slist_append(headers.release(), auth.c_str()));
+        // On failure curl_slist_append returns nullptr and leaves the input
+        // list intact, which `headers` still owns — never send the request
+        // with the Authorization header silently missing.
+        curl_slist* extended = curl_slist_append(headers.get(), auth.c_str());
+        if (!extended) {
+            result.error = "failed to build request headers";
+            return result;
+        }
+        headers.release();
+        headers.reset(extended);
     }
 
     std::string response_body;
