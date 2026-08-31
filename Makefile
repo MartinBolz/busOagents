@@ -22,6 +22,12 @@ STRESS_SOURCES = $(TESTS_DIR)/stress_test.cpp \
                  $(SRC_DIR)/CANBus.cpp \
                  $(SRC_DIR)/AgentNode.cpp \
                  $(SRC_DIR)/LoggerNode.cpp
+
+CONFIG_TEST_TARGET = llm_config_test
+CONFIG_TEST_SOURCES = $(TESTS_DIR)/llm_config_test.cpp \
+                      $(SRC_DIR)/LLMConfig.cpp
+CONFIG_TEST_OBJECTS = $(BUILD_DIR)/llm_config_test.o $(BUILD_DIR)/LLMConfig.o
+
 # Objects
 OBJECTS = $(patsubst $(SRC_DIR)/%.cpp,$(BUILD_DIR)/%.o,$(SOURCES))
 STRESS_OBJECTS = $(patsubst $(TESTS_DIR)/%.cpp,$(BUILD_DIR)/%.o,$(filter $(TESTS_DIR)/%.cpp,$(STRESS_SOURCES))) \
@@ -29,11 +35,11 @@ STRESS_OBJECTS = $(patsubst $(TESTS_DIR)/%.cpp,$(BUILD_DIR)/%.o,$(filter $(TESTS
 
 # Compiler-generated header dependency files. These ensure that changing a
 # header rebuilds every object file that includes it.
-DEPS = $(sort $(OBJECTS:.o=.d) $(STRESS_OBJECTS:.o=.d))
+DEPS = $(sort $(OBJECTS:.o=.d) $(STRESS_OBJECTS:.o=.d) $(CONFIG_TEST_OBJECTS:.o=.d))
 
-.PHONY: all directories clean run run_stress
+.PHONY: all directories clean run run_stress test
 
-all: directories $(TARGET) $(STRESS_TARGET)
+all: directories $(TARGET) $(STRESS_TARGET) $(CONFIG_TEST_TARGET)
 
 directories:
 	@mkdir -p $(BUILD_DIR) logs
@@ -43,6 +49,12 @@ $(TARGET): $(OBJECTS)
 
 $(STRESS_TARGET): directories $(STRESS_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(STRESS_OBJECTS) -o $(STRESS_TARGET)
+
+$(CONFIG_TEST_TARGET): directories $(CONFIG_TEST_OBJECTS)
+	$(CXX) $(CXXFLAGS) $(CONFIG_TEST_OBJECTS) -o $(CONFIG_TEST_TARGET)
+
+test: $(CONFIG_TEST_TARGET)
+	./$(CONFIG_TEST_TARGET)
 
 # Compile src/ files
 $(BUILD_DIR)/%.o: $(SRC_DIR)/%.cpp | directories
@@ -55,7 +67,7 @@ $(BUILD_DIR)/%.o: $(TESTS_DIR)/%.cpp | directories
 clean:
 	rm -f $(BUILD_DIR)/*.o $(BUILD_DIR)/*.d $(BUILD_DIR)/*.csv \
 	      $(BUILD_DIR)/orchestration $(BUILD_DIR)/stress_test \
-	      $(TARGET) $(STRESS_TARGET)
+	      $(TARGET) $(STRESS_TARGET) $(CONFIG_TEST_TARGET)
 
 run: $(TARGET)
 	./$(TARGET)
