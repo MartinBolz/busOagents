@@ -60,10 +60,13 @@ class CANBus{
 
 	//starts the always-on bus thread (event-driven: sleeps until work
 	//arrives). No-op if already running. Do not mix with manual tick().
+	//start()/stop() are meant to be called from a single owning thread;
+	//concurrent start/stop calls from multiple threads are not supported.
 	void start();
 
 	//signals the bus thread to finish and joins it. Idempotent; also run
-	//by the destructor. Frames still queued when stop() runs are dropped.
+	//by the destructor. Frames still queued when stop() runs remain queued
+	//and are delivered if the bus is started again.
 	void stop();
 
 	//true while the bus thread is running
