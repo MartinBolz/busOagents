@@ -112,9 +112,16 @@ int main() {
 
     // --- C: stop is idempotent and the bus restarts cleanly ---
     {
-        CANBus bus("ThreadBusC");
+        // sender/receiver must be declared (and thus constructed) BEFORE
+        // bus: locals are destroyed in reverse order, so this makes ~CANBus
+        // run first at scope exit. That stops and joins the bus thread
+        // before the nodes it might still be delivering to are destroyed —
+        // otherwise wait_until below can return the instant receive_frame()
+        // bumps count() mid-broadcast, while the bus thread is still inside
+        // nodesProcessMsg() touching receiver, racing its destruction.
         RecordingNode sender(1, "Sender");
         RecordingNode receiver(2, "Receiver");
+        CANBus bus("ThreadBusC");
         bus.connect_node(&sender);
         bus.connect_node(&receiver);
 

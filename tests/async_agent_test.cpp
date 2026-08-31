@@ -34,7 +34,9 @@ bool wait_until(Pred pred, std::chrono::milliseconds limit) {
 }
 
 // Fake model with a configurable service time. `entered` lets tests wait
-// until the call is genuinely in flight on a worker thread.
+// until the call is genuinely in flight on a worker thread. `calls` counts
+// invocations, for tests that dispatch the same client across more than one
+// task and need to tell those separate calls apart.
 class FakeLLMClient : public LLMClient {
 public:
     FakeLLMClient(Result canned, std::chrono::milliseconds delay)
@@ -43,11 +45,13 @@ public:
 
     Result complete(const std::string&) const override {
         entered = true;
+        ++calls;
         std::this_thread::sleep_for(delay_);
         return canned_;
     }
 
     mutable std::atomic<bool> entered{false};
+    mutable std::atomic<int> calls{0};
 
 private:
     Result canned_;
@@ -201,6 +205,49 @@ int main() {
         human.new_task(1, "doomed");
         CHECK(wait_until([&] { return observer.count() == 1; }, ms(3000)));
         CHECK(observer.snapshot()[0].prompt.rfind("[error]", 0) == 0);
+        CHECK(wait_until(
+            [&] { return worker.state() == AgentNode::NodeState::Idle; },
+            ms(1000)));
+
+        pool.shutdown();
+        bus.stop();
+    }
+
+    // --- E: non-emergency stop_task during async Working discards the
+    // stale completion and auto-starts the queued task ---
+    {
+        CANBus bus("AsyncBusE");
+        ThreadPool pool(2);
+        auto slow = std::make_shared<FakeLLMClient>(
+            LLMClient::Result{true, "done", ""}, ms(300));
+        AgentNode worker(1, "Worker", slow, &pool);
+        AgentNode human(2, "Human");
+        ResultObserver observer;
+        bus.connect_node(&worker);
+        bus.connect_node(&human);
+        bus.connect_node(&observer);
+        bus.start();
+
+        int task1 = human.new_task(1, "first");
+        CHECK(wait_until([&] { return slow->calls.load() == 1; }, ms(2000)));
+        int task2 = human.new_task(1, "second");  // queues behind task1
+
+        human.stop_task(1, task1);
+
+        // stop_task resets the agent (bumping the generation) and
+        // immediately auto-starts task2 via runNextTask().
+        CHECK(wait_until([&] { return slow->calls.load() == 2; }, ms(2000)));
+        CHECK(wait_until([&] { return observer.count() == 1; }, ms(3000)));
+        std::this_thread::sleep_for(
+            ms(500));  // give task1's late completion time to (not) land
+        {
+            auto seen = observer.snapshot();
+            CHECK(seen.size() == 1);
+            if (!seen.empty()) {
+                CHECK(seen[0].task_id == task2);
+                CHECK(seen[0].task_id != task1);
+            }
+        }
         CHECK(wait_until(
             [&] { return worker.state() == AgentNode::NodeState::Idle; },
             ms(1000)));
