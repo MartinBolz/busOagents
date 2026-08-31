@@ -55,6 +55,8 @@ ASYNC_AGENT_TEST_OBJECTS = $(BUILD_DIR)/async_agent_test.o $(BUILD_DIR)/AgentNod
                            $(BUILD_DIR)/CANNode.o $(BUILD_DIR)/CANBus.o \
                            $(BUILD_DIR)/LLMClient.o $(BUILD_DIR)/ThreadPool.o
 
+TSAN_TARGET = async_agent_test_tsan
+
 # Objects
 OBJECTS = $(patsubst $(SRC_DIR)/%.cpp,$(BUILD_DIR)/%.o,$(SOURCES))
 STRESS_OBJECTS = $(patsubst $(TESTS_DIR)/%.cpp,$(BUILD_DIR)/%.o,$(filter $(TESTS_DIR)/%.cpp,$(STRESS_SOURCES))) \
@@ -64,7 +66,7 @@ STRESS_OBJECTS = $(patsubst $(TESTS_DIR)/%.cpp,$(BUILD_DIR)/%.o,$(filter $(TESTS
 # header rebuilds every object file that includes it.
 DEPS = $(sort $(OBJECTS:.o=.d) $(STRESS_OBJECTS:.o=.d) $(CONFIG_TEST_OBJECTS:.o=.d) $(CLIENT_TEST_OBJECTS:.o=.d) $(TASK_LOOP_TEST_OBJECTS:.o=.d) $(BUS_THREAD_TEST_OBJECTS:.o=.d) $(THREAD_POOL_TEST_OBJECTS:.o=.d) $(ASYNC_AGENT_TEST_OBJECTS:.o=.d))
 
-.PHONY: all directories clean run run_stress test
+.PHONY: all directories clean run run_stress test tsan
 
 all: directories $(TARGET) $(STRESS_TARGET) $(CONFIG_TEST_TARGET) $(CLIENT_TEST_TARGET) $(TASK_LOOP_TEST_TARGET) $(BUS_THREAD_TEST_TARGET) $(THREAD_POOL_TEST_TARGET) $(ASYNC_AGENT_TEST_TARGET)
 
@@ -95,6 +97,16 @@ $(THREAD_POOL_TEST_TARGET): directories $(THREAD_POOL_TEST_OBJECTS)
 $(ASYNC_AGENT_TEST_TARGET): directories $(ASYNC_AGENT_TEST_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(ASYNC_AGENT_TEST_OBJECTS) -o $(ASYNC_AGENT_TEST_TARGET) $(LDLIBS)
 
+$(TSAN_TARGET): directories
+	$(CXX) $(CXXFLAGS) -fsanitize=thread -g \
+	  $(TESTS_DIR)/async_agent_test.cpp $(SRC_DIR)/AgentNode.cpp \
+	  $(SRC_DIR)/CANNode.cpp $(SRC_DIR)/CANBus.cpp \
+	  $(SRC_DIR)/LLMClient.cpp $(SRC_DIR)/ThreadPool.cpp \
+	  -o $(TSAN_TARGET) $(LDLIBS)
+
+tsan: $(TSAN_TARGET)
+	./$(TSAN_TARGET)
+
 test: $(CONFIG_TEST_TARGET) $(CLIENT_TEST_TARGET) $(TASK_LOOP_TEST_TARGET) $(BUS_THREAD_TEST_TARGET) $(THREAD_POOL_TEST_TARGET) $(ASYNC_AGENT_TEST_TARGET)
 	./$(CONFIG_TEST_TARGET) && ./$(CLIENT_TEST_TARGET) && ./$(TASK_LOOP_TEST_TARGET) && ./$(BUS_THREAD_TEST_TARGET) && ./$(THREAD_POOL_TEST_TARGET) && ./$(ASYNC_AGENT_TEST_TARGET)
 
@@ -111,7 +123,7 @@ clean:
 	      $(BUILD_DIR)/orchestration $(BUILD_DIR)/stress_test \
 	      $(TARGET) $(STRESS_TARGET) $(CONFIG_TEST_TARGET) $(CLIENT_TEST_TARGET) \
 	      $(TASK_LOOP_TEST_TARGET) $(BUS_THREAD_TEST_TARGET) $(THREAD_POOL_TEST_TARGET) \
-	      $(ASYNC_AGENT_TEST_TARGET)
+	      $(ASYNC_AGENT_TEST_TARGET) $(TSAN_TARGET)
 
 run: $(TARGET)
 	./$(TARGET)

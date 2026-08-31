@@ -3,12 +3,16 @@
 #include <string>
 #include <cstdlib>
 #include <memory>
+#include <atomic>
+#include <csignal>
+#include <thread>
 
 #include "../include/CANBus.h"
 #include "../include/AgentNode.h"
 #include "../include/LoggerNode.h"
 #include "../include/LLMConfig.h"
 #include "../include/LLMClient.h"
+#include "../include/ThreadPool.h"
 
 void run_bus_cycle(CANBus& bus) {
     // Tick 1: arbitrate and broadcast one frame.
@@ -24,12 +28,24 @@ void print_test(const std::string& testName) {
     std::cout << "========================================\n";
 }
 
-// Runs when LLM_BASE_URL/LLM_MODEL are configured: one real task makes the
-// full round trip prompt -> model -> AgentResult back to the requester.
-int run_llm_demo(std::shared_ptr<const LLMClient> llm) {
-    CANBus bus("LiveBus");
+namespace {
+std::atomic<bool> g_interrupted{false};
+}
 
-    AgentNode worker(1, "Worker Agent", llm);
+extern "C" void handle_sigint(int){
+    g_interrupted.store(true);
+}
+
+// Runs when LLM_BASE_URL/LLM_MODEL are configured: the always-on bus
+// thread routes one real task end to end — no manual tick() anywhere.
+// Ctrl-C stops the demo cleanly at any point.
+int run_llm_demo(std::shared_ptr<const LLMClient> llm) {
+    std::signal(SIGINT, handle_sigint);
+
+    CANBus bus("LiveBus");
+    ThreadPool pool(2);
+
+    AgentNode worker(1, "Worker Agent", llm, &pool);
     AgentNode human(2, "Human User");
     LoggerNode logger(100, "Logger");
 
@@ -37,17 +53,31 @@ int run_llm_demo(std::shared_ptr<const LLMClient> llm) {
     bus.connect_node(&human);
     bus.connect_node(&logger);
 
-    print_test("LIVE LLM DEMO: HUMAN SENDS ONE TASK TO WORKER");
+    print_test("LIVE LLM DEMO: ALWAYS-ON BUS, ONE TASK (CTRL-C TO STOP)");
 
+    bus.start();
     human.new_task(
         worker.getID(),
         "In one short sentence, say something interesting about beer."
     );
 
-    // Enough ticks to deliver the task, execute it, and deliver the result.
-    for (int i = 0; i < 10; ++i) {
-        bus.tick();
+    // Wait for the worker to pick the task up and finish it (or Ctrl-C /
+    // a 90s safety deadline, comfortably above any configured timeout).
+    bool sawWorking = false;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(90);
+    while (!g_interrupted.load() &&
+           std::chrono::steady_clock::now() < deadline) {
+        const AgentNode::NodeState state = worker.state();
+        if (state == AgentNode::NodeState::Working) sawWorking = true;
+        if (sawWorking && state == AgentNode::NodeState::Idle) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
+    // Let the result frame reach the requester before shutting down.
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+    pool.shutdown();
+    bus.stop();
 
     print_test("LIVE DEMO COMPLETE");
     return 0;

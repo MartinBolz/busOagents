@@ -65,3 +65,10 @@ With the variables unset, `make run` executes the original offline routing
 demo. See `.env.example` for more provider examples. Building requires
 libcurl (preinstalled on macOS; `apt install libcurl4-openssl-dev` on
 Debian/Ubuntu).
+
+In live mode the bus runs as an always-on background thread — no manual
+stepping — and model calls execute on a small worker pool, so a slow or
+hung endpoint never blocks message routing (an emergency stop issued while
+a call is in flight cancels the task and its result is discarded). Ctrl-C
+shuts the demo down cleanly. Run `make tsan` to execute the threaded test
+suite under ThreadSanitizer.
