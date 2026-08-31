@@ -12,6 +12,12 @@
 Fixed-size worker pool for blocking work (the LLM HTTP calls), so the bus
 thread never blocks on the network.
 
+Threading contract:
+- enqueue() is thread-safe and may be called from any thread.
+- shutdown() and the destructor MUST be called from a single owning thread
+  only — never concurrently from two threads, and never from inside a job
+  running on this pool (would cause self-join deadlock).
+
 Shutdown semantics: jobs already running finish; jobs still queued are
 discarded; enqueue() after shutdown is a silent no-op. shutdown() must run
 before any object captured by a queued job is destroyed.
@@ -27,7 +33,9 @@ public:
     //thread-safe; discarded if shutdown has started
     void enqueue(std::function<void()> job);
 
-    //idempotent: finish in-flight jobs, drop queued ones, join all workers
+    //Idempotent: finish in-flight jobs, drop queued ones, join all workers.
+    //Single-owner thread only: must not be called concurrently or from
+    //within a job. See class-level threading contract above.
     void shutdown();
 
 private:
