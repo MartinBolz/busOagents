@@ -61,9 +61,8 @@ private:
     // Who assigned the active task; AgentResult frames go back to them.
     int currentTaskSender = -1;
 
-    //this is not implemented but it will change the nodes state
-    //probably also will reset the agent
-    //and send a frame to the assigner of the task with a report message
+    // Resets the agent and starts the next queued task; the result frame
+    // for the just-finished task is emitted by the caller, executeCurrentTask.
     void completeCurrentTask();
 
     //these handles are for reacting to a frame and to are dispatched by process frame!
@@ -83,8 +82,8 @@ private:
     //returns the nextTaskId by incrementing when a new task is called
     int nextTask();
 
-    //not implemented yet
-    //this is ran after a stopping event or when a completed event happens
+    // Pops the next queued task and begins it when the agent is idle;
+    // run after a stopping event or when a completed event happens.
     void runNextTask();
 
     //this resets the agent to the default keeps its taskQueue

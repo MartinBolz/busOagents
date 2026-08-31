@@ -61,7 +61,9 @@ std::string LLMClient::build_request_body(const std::string& model,
             {{"role", "user"}, {"content", prompt}},
         })},
     };
-    return body.dump();
+    // error_handler_t::replace swaps invalid UTF-8 bytes for U+FFFD instead
+    // of throwing; prompts are arbitrary caller bytes, not guaranteed UTF-8.
+    return body.dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
 LLMClient::Result LLMClient::parse_response(long http_status,
@@ -87,7 +89,13 @@ LLMClient::Result LLMClient::parse_response(long http_status,
         return result;
     }
 
-    const json& message = (*choices)[0].value("message", json::object());
+    const json& first_choice = (*choices)[0];
+    if (!first_choice.is_object()) {
+        result.error = "response choice was not an object: " + truncate_for_error(body);
+        return result;
+    }
+
+    const json& message = first_choice.value("message", json::object());
     if (!message.contains("content") || !message["content"].is_string()) {
         result.error = "response had no message content: " + truncate_for_error(body);
         return result;

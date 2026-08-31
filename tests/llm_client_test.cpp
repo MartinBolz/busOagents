@@ -60,6 +60,29 @@ int main() {
         CHECK(!r.error.empty());
     }
 
+    // 2xx JSON but choices[0] is not an object: reported, never thrown.
+    {
+        LLMClient::Result r = LLMClient::parse_response(200, R"({"choices":["x"]})");
+        CHECK(!r.ok);
+        CHECK(!r.error.empty());
+    }
+
+    // 2xx JSON, choices[0] is an object but message has no content: reported, never thrown.
+    {
+        LLMClient::Result r = LLMClient::parse_response(200, R"({"choices":[{"message":{}}]})");
+        CHECK(!r.ok);
+        CHECK(!r.error.empty());
+    }
+
+    // build_request_body never throws on invalid UTF-8 in the prompt, and the
+    // resulting body is still parseable JSON.
+    {
+        std::string prompt = std::string("bad \xFF byte");
+        std::string body = LLMClient::build_request_body("test-model", prompt);
+        nlohmann::json parsed = nlohmann::json::parse(body, nullptr, false);
+        CHECK(!parsed.is_discarded());
+    }
+
     if (failures == 0) {
         std::printf("llm_client_test: all checks passed\n");
     }
