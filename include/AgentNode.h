@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <utility>
+#include <vector>
 
 class ThreadPool;
 
@@ -72,7 +73,10 @@ public:
     };
 
     // Thread-safe snapshot of every task this agent has finished with, in
-    // finish order. The bus thread appends; any thread may read.
+    // finish order. The bus thread appends; any thread may read. Grows
+    // unbounded for the life of the agent — a long-lived monitor should
+    // snapshot sparingly rather than poll tightly; a bounded/cursor-based
+    // history is a named follow-on, not implemented here.
     std::vector<FinishedTask> finished_history() const;
 
 private:
@@ -125,9 +129,6 @@ private:
 
     //this resets the agent to the default keeps its taskQueue
     void resetAgent();
-
-    //this resets the agent to the default with empty taskQueue only called my emergency stop
-    void emegencyResetAgent();
 
     // Hands the active task to the worker pool; the completion returns on
     // the bus thread via handle_async_completion(). Returns whether the

@@ -82,15 +82,6 @@ void AgentNode::resetAgent(){
     ++taskGeneration;  // invalidates any model call still in flight
 }
 
-//this resets the agent to the default with empty taskQueue only called my emergency stop
-void AgentNode::emegencyResetAgent(){
-    resetAgent();
-    while (!taskqueue.empty()){
-        taskqueue.pop_front();
-    }
-
-}
-
 //stop everything on the bus and reset agents
 //the controller/human agent must reassign each tasks to the agents after this 
 void AgentNode::emergencyStop(){
@@ -120,19 +111,25 @@ void AgentNode::handle_emergency_stop(const CANFrame& frame){
         recordOutcome(currentTaskID, TaskOutcome::Stopped);
     }
     // Queued tasks never started; tell each requester rather than
-    // silently vanishing them.
+    // silently vanishing them. Fields are read and the frame popped BEFORE
+    // create_frame() runs (rather than held across it via a reference/
+    // iterator into taskqueue), so nothing here depends on the bus being
+    // non-reentrant — mirrors handle_stop_task's queued-cancel shape.
     while (!taskqueue.empty()) {
-        const CANFrame& queued = taskqueue.front();
-        if (llm) {
-            create_frame(queued.sender, CANFrame::MsgType::AgentResult,
-                         queued.task_id, "[error] task cancelled by emergency stop");
-        }
-        recordOutcome(queued.task_id, TaskOutcome::Cancelled);
+        const int cancelledID = taskqueue.front().task_id;
+        const int submitter = taskqueue.front().sender;
         taskqueue.pop_front();
+        if (llm) {
+            create_frame(submitter, CANFrame::MsgType::AgentResult,
+                         cancelledID, "[error] task cancelled by emergency stop");
+        }
+        recordOutcome(cancelledID, TaskOutcome::Cancelled);
     }
 
     currentState = NodeState::Stopping;
-    emegencyResetAgent();
+    // Queue was already drained (with notification) above; resetAgent()
+    // only needs to clear the active-task fields and bump the generation.
+    resetAgent();
 
 }
 
@@ -151,6 +148,8 @@ void AgentNode::handle_stop_task(const CANFrame& frame){
     }
     
     //dont stop the task if I am idle
+    // Idle implies an empty queue — every resetAgent() caller drains or
+    // refills via runNextTask().
     if (currentState == NodeState::Idle){
         return;
     }
@@ -171,14 +170,20 @@ void AgentNode::handle_stop_task(const CANFrame& frame){
             if (it->task_id != frame.task_id) {
                 continue;
             }
-            std::cout << getName() << " cancelled queued task "
-                      << it->task_id << std::endl;
-            if (llm) {
-                create_frame(it->sender, CANFrame::MsgType::AgentResult,
-                             it->task_id, "[error] task cancelled while queued");
-            }
-            recordOutcome(it->task_id, TaskOutcome::Cancelled);
+            // Fields read and the frame erased BEFORE create_frame() runs —
+            // held across it, an iterator into taskqueue would only be
+            // safe today because the bus is non-reentrant; this shape
+            // doesn't depend on that staying true.
+            const int cancelledID = it->task_id;
+            const int submitter = it->sender;
             taskqueue.erase(it);
+            std::cout << getName() << " cancelled queued task "
+                      << cancelledID << std::endl;
+            if (llm) {
+                create_frame(submitter, CANFrame::MsgType::AgentResult,
+                             cancelledID, "[error] task cancelled while queued");
+            }
+            recordOutcome(cancelledID, TaskOutcome::Cancelled);
             return;
         }
         return;  // unknown id: silent no-op, as for a wrong active id

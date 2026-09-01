@@ -8,7 +8,7 @@ By separating the "control plane" (C++ message routing) from the "compute plane"
 ## 2. System Architecture
 The system models a hardware Controller Area Network (CAN):
 *   **The Wire (`CANBus`)**: A central dispatcher that acts as the physical network. It has no knowledge of AI or prompts; it simply arbitrates and broadcasts frames.
-*   **The Nodes (`AgentNode` / `CANNode`)**: Independent software actors. Each node maintains its own state (`Idle`, `Working`, `Stopping`) and asynchronous task queue.
+*   **The Nodes (`AgentNode` / `CANNode`)**: Independent software actors. Each node maintains its own state (`Idle`, `Working`, `Stopping`, `Error`, `Completed`) and asynchronous task queue.
 *   **The Messages (`CANFrame`)**: Lightweight data packets containing a Target ID, a Sender ID, an Enum Identifier for priority, and a string payload (the LLM prompt).
 
 ## 3. Core Data Structures 
@@ -75,6 +75,6 @@ it completes or `LLM_TIMEOUT_MS` elapses). Ctrl-C shuts the demo down
 cleanly. Run `make tsan` to execute the threaded test suite under
 ThreadSanitizer.
 
-In live mode, every task an executing agent handles ends in exactly one `AgentResult` frame back to its requester — success, `[error]` failure, stopped, or cancelled — except for the documented shutdown races: a completion racing bus shutdown, or a pool-accepted job silently discarded when `ThreadPool::shutdown()` starts before a worker picks it up, can leave a task unreported (see `include/ThreadPool.h`). The `stop_task` operation can cancel a task that is still queued (not yet executing), removing it from the queue before execution begins.
+In live mode, every task an executing agent handles ends in exactly one `AgentResult` frame back to its requester — success, `[error]` failure, stopped, or cancelled — except for the documented shutdown races: a completion racing bus shutdown, or a pool-accepted job silently discarded when `ThreadPool::shutdown()` starts before a worker picks it up, can leave a task unreported (see `include/ThreadPool.h`). Every terminal outcome is also recorded to a queryable ledger — `AgentNode::finished_history()`, a `{taskID, TaskOutcome}` list in finish order (`TaskOutcome` is `Completed`, `Failed`, `Stopped`, or `Cancelled`) — which is what the live demo's TASK LIFECYCLE SUMMARY prints at shutdown. The `stop_task` operation can cancel a task that is still queued (not yet executing), removing it from the queue before execution begins.
 
-An async task's execution duration is bounded by `LLM_TIMEOUT_MS` (a timeout on the HTTP call itself). A task-level watchdog timer is deferred as a follow-on (issue #2), providing a separate stop mechanism that interrupts a task after a specified deadline even if the model call has not yet timed out.
+An async task's execution duration is bounded by `LLM_TIMEOUT_MS` (a timeout on the HTTP call itself). A task-level watchdog timer is deferred per issue #3's own text; it requires the timer facility deferred from issue #2's scope, and would provide a separate stop mechanism that interrupts a task after a specified deadline even if the model call has not yet timed out.

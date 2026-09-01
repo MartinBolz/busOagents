@@ -166,6 +166,44 @@ int main() {
         CHECK(worker.finished_history().empty());
     }
 
+    // --- Offline emergency stop: an offline agent can still be Working
+    // (parked, since it never executes) and can still have a queued task.
+    // emergencyStop() records BOTH outcomes even though it emits NO
+    // AgentResult for either (emission is llm-gated, recording is not —
+    // see the comment on the previous scenario's assertion above). ---
+    {
+        CANBus bus("TestBus4");
+        AgentNode worker(1, "Worker");  // offline: no llm
+        AgentNode human(2, "Human");
+        ResultObserver observer;
+        bus.connect_node(&worker);
+        bus.connect_node(&human);
+        bus.connect_node(&observer);
+
+        int t1 = human.new_task(1, "active task");
+        drain(bus, 2);  // deliver + process: worker starts t1, parked Working
+        CHECK(worker.state() == AgentNode::NodeState::Working);
+
+        int t2 = human.new_task(1, "queued task");
+        drain(bus, 2);  // deliver + process: worker still Working, so t2 queues
+
+        human.emergencyStop();
+        drain(bus, 2);  // deliver + process the EmergencyStop frame
+
+        CHECK(worker.state() == AgentNode::NodeState::Idle);
+        CHECK(observer.results.empty());  // emission is llm-gated; offline emits nothing
+        {
+            auto history = worker.finished_history();
+            CHECK(history.size() == 2);
+            if (history.size() == 2) {
+                CHECK(history[0].taskID == t1);
+                CHECK(history[0].outcome == AgentNode::TaskOutcome::Stopped);
+                CHECK(history[1].taskID == t2);
+                CHECK(history[1].outcome == AgentNode::TaskOutcome::Cancelled);
+            }
+        }
+    }
+
     if (failures == 0) {
         std::printf("task_loop_test: all checks passed\n");
     }

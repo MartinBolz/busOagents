@@ -586,7 +586,7 @@ int main() {
 
         pool.shutdown();  // pool is down; bus keeps running
 
-        human.new_task(1, "doomed by shutdown");
+        int task = human.new_task(1, "doomed by shutdown");
 
         CHECK(wait_until([&] { return observer.count() == 1; }, ms(2000)));
         {
@@ -601,6 +601,14 @@ int main() {
             [&] { return worker.state() == AgentNode::NodeState::Idle; },
             ms(1000)));
         CHECK(fake->calls.load() == 0);  // the model was never actually called
+        {
+            auto history = worker.finished_history();
+            CHECK(history.size() == 1);
+            if (!history.empty()) {
+                CHECK(history[0].taskID == task);
+                CHECK(history[0].outcome == AgentNode::TaskOutcome::Failed);
+            }
+        }
     }
 
     // --- I: ReplaceTask arriving after pool shutdown has begun — asserts
@@ -654,6 +662,18 @@ int main() {
         std::this_thread::sleep_for(
             ms(500));  // give the stale original call's result time to (not) land
         CHECK(observer.count() == 1);
+        {
+            // The sharp case: a generation bump (ReplaceTask) composed with
+            // a refused re-dispatch (shutdown) — exactly ONE record, never
+            // two, is the assertion a double-record bug would actually
+            // surface on.
+            auto history = worker.finished_history();
+            CHECK(history.size() == 1);
+            if (!history.empty()) {
+                CHECK(history[0].taskID == task1);
+                CHECK(history[0].outcome == AgentNode::TaskOutcome::Failed);
+            }
+        }
 
         bus.stop();
     }
@@ -745,8 +765,13 @@ int main() {
     {
         CANBus bus("AsyncBusK");
         ThreadPool pool(2);
+        // ms(1500), not ms(300): the negative-case wait (150ms) plus the
+        // arbitration-race settle (50ms) leave only ~90ms of slack inside a
+        // 300ms window before t1 could complete out from under the later
+        // Working-state assertions — same generous-delay precedent as
+        // Scenario I.
         auto slow = std::make_shared<FakeLLMClient>(
-            LLMClient::Result{true, "", ""}, ms(300));  // content unused; see FakeLLMClient
+            LLMClient::Result{true, "", ""}, ms(1500));  // content unused; see FakeLLMClient
         AgentNode worker(1, "Worker", slow, &pool);
         AgentNode human(2, "Human");
         ResultObserver observer;

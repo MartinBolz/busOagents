@@ -51,6 +51,25 @@ public:
     std::atomic<int> resultCount{0};
 };
 
+// Mirrors CANBus::printState()'s precedent: a switch with NO default case
+// over every enumerator, plus a trailing fallback return. With no default,
+// -Wswitch (enabled via -Wall) flags this function the moment a new
+// TaskOutcome enumerator is added anywhere it isn't handled here, instead
+// of a future outcome silently falling through to the wrong label.
+static const char* outcome_name(AgentNode::TaskOutcome outcome) {
+    switch (outcome) {
+        case AgentNode::TaskOutcome::Completed:
+            return "completed";
+        case AgentNode::TaskOutcome::Failed:
+            return "failed";
+        case AgentNode::TaskOutcome::Stopped:
+            return "stopped";
+        case AgentNode::TaskOutcome::Cancelled:
+            return "cancelled";
+    }
+    return "unknown";
+}
+
 // Runs when LLM_BASE_URL/LLM_MODEL are configured: the always-on bus
 // thread routes one real task end to end — no manual tick() anywhere.
 // Ctrl-C stops the demo cleanly at any point.
@@ -90,6 +109,7 @@ int run_llm_demo(std::shared_ptr<const LLMClient> llm) {
     print_test("LIVE LLM DEMO: ALWAYS-ON BUS, TWO TASKS (CTRL-C TO STOP)");
 
     bus.start();
+    constexpr int kDemoTasks = 2;
     human.new_task(
         worker.getID(),
         "In one short sentence, say something interesting about beer."
@@ -103,7 +123,7 @@ int run_llm_demo(std::shared_ptr<const LLMClient> llm) {
     // a 90s safety deadline, comfortably above any configured timeout).
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(90);
-    while (!g_interrupted.load() && watcher.resultCount.load() < 2 &&
+    while (!g_interrupted.load() && watcher.resultCount.load() < kDemoTasks &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
@@ -124,11 +144,7 @@ int run_llm_demo(std::shared_ptr<const LLMClient> llm) {
     print_test("TASK LIFECYCLE SUMMARY");
     for (const AgentNode::FinishedTask& finished : worker.finished_history()) {
         std::cout << "task " << finished.taskID << " -> "
-                  << (finished.outcome == AgentNode::TaskOutcome::Completed ? "completed"
-                      : finished.outcome == AgentNode::TaskOutcome::Failed  ? "failed"
-                      : finished.outcome == AgentNode::TaskOutcome::Stopped ? "stopped"
-                                                                            : "cancelled")
-                  << std::endl;
+                  << outcome_name(finished.outcome) << std::endl;
     }
 
     print_test("LIVE DEMO COMPLETE");
