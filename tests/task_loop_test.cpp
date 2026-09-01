@@ -157,8 +157,12 @@ int main() {
 
         CHECK(observer.results.empty());
         CHECK(worker.state() == AgentNode::NodeState::Working);
-        // Offline agents never finish a task (there is no llm to run it
-        // against), so nothing is ever recorded.
+        // recordOutcome() itself is not gated on llm — only emission is
+        // (an offline agent hit by stop_task/emergencyStop would still
+        // record an outcome). This scenario records nothing because no
+        // task ever reaches a terminal state at all: with no llm, the
+        // agent never executes or emits, and nothing here stops or cancels
+        // it either — it's simply left parked in Working.
         CHECK(worker.finished_history().empty());
     }
 

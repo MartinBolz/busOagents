@@ -75,6 +75,6 @@ it completes or `LLM_TIMEOUT_MS` elapses). Ctrl-C shuts the demo down
 cleanly. Run `make tsan` to execute the threaded test suite under
 ThreadSanitizer.
 
-Every assigned task generates exactly one `AgentResult` frame back to its requester — indicating success, failure (`[error]`), stopped, or cancelled — ensuring the requester always receives deterministic feedback regardless of task completion mode. The `stop_task` operation can cancel a task that is still queued (not yet executing), removing it from the queue before execution begins.
+In live mode, every task an executing agent handles ends in exactly one `AgentResult` frame back to its requester — success, `[error]` failure, stopped, or cancelled — except for the documented shutdown races: a completion racing bus shutdown, or a pool-accepted job silently discarded when `ThreadPool::shutdown()` starts before a worker picks it up, can leave a task unreported (see `include/ThreadPool.h`). The `stop_task` operation can cancel a task that is still queued (not yet executing), removing it from the queue before execution begins.
 
 An async task's execution duration is bounded by `LLM_TIMEOUT_MS` (a timeout on the HTTP call itself). A task-level watchdog timer is deferred as a follow-on (issue #2), providing a separate stop mechanism that interrupts a task after a specified deadline even if the model call has not yet timed out.

@@ -156,6 +156,16 @@ void AgentNode::handle_stop_task(const CANFrame& frame){
     }
 
     // Not the active task: it may still be waiting in the queue.
+    //
+    // Protocol note: task IDs are per-sender counters (see next_task_id),
+    // not globally unique — two different submitters can each have a
+    // queued task numbered, say, 0. This search matches on task_id alone
+    // (first match wins), so a StopTask naming an ID that collides across
+    // submitters could in principle cancel the wrong submitter's queued
+    // task. This is a pre-existing ambiguity in the wire protocol itself
+    // (StopTask/ReplaceTask frames never carry the target task's original
+    // sender), not something introduced or fixed here — documented, not
+    // redesigned.
     if (frame.task_id != myTaskID()) {
         for (auto it = taskqueue.begin(); it != taskqueue.end(); ++it) {
             if (it->task_id != frame.task_id) {

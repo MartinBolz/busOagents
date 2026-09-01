@@ -7,7 +7,6 @@
 #include <deque>
 #include <memory>
 #include <mutex>
-#include <queue>
 #include <utility>
 
 class ThreadPool;
@@ -36,8 +35,10 @@ public:
     // Receiving agents stop their current task and clear queued tasks.
     void emergencyStop();
 
-    // Requests that a target agent stop a particular task.
-    // The target ignores the request if taskID is not its current task.
+    // Requests that a target agent stop a particular task: its current
+    // task if taskID matches, otherwise a matching task still waiting in
+    // its own queue (cancelled there before it ever executes). The target
+    // ignores the request if taskID matches neither.
     void stop_task(int target, int taskID);
 
     

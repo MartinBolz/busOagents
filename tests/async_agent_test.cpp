@@ -286,6 +286,82 @@ int main() {
         }
     }
 
+    // --- C2: emergency stop also cancels QUEUED tasks (not just the active
+    // one), and each cancellation is addressed to its OWN submitter — a
+    // THREE-node shape (worker, submitter A, submitter B), since a single
+    // submitter couldn't tell "A's stopped task" and "B's cancelled task"
+    // apart by target_id alone. handle_emergency_stop()'s queue-drain was
+    // never actually exercised by a test until now (a gap in the original
+    // plan, not something changed here) — this is that missing coverage. ---
+    {
+        CANBus bus("AsyncBusC2");
+        ThreadPool pool(2);
+        auto slow = std::make_shared<FakeLLMClient>(
+            LLMClient::Result{true, "", ""}, ms(300));  // content unused; see FakeLLMClient
+        AgentNode worker(1, "Worker", slow, &pool);
+        AgentNode submitterA(2, "SubmitterA");
+        AgentNode submitterB(3, "SubmitterB");
+        ResultObserver observer;
+        bus.connect_node(&worker);
+        bus.connect_node(&submitterA);
+        bus.connect_node(&submitterB);
+        bus.connect_node(&observer);
+        ShutdownGuard guard{pool, bus};
+        bus.start();
+
+        int t1 = submitterA.new_task(1, "first");
+        CHECK(wait_until([&] { return slow->calls.load() == 1; }, ms(2000)));
+
+        int t2 = submitterB.new_task(1, "second");  // queues behind t1
+
+        // Same arbitration-race reasoning as Scenario E's comment: let t2's
+        // NewTask frame land and get queued before the emergency stop
+        // (higher priority in arbitration) is sent, so it can't arbitrate
+        // ahead of t2 and leave the queue empty when the stop lands.
+        std::this_thread::sleep_for(ms(50));
+
+        submitterA.emergencyStop();  // either node may broadcast it
+
+        CHECK(wait_until(
+            [&] { return worker.state() == AgentNode::NodeState::Idle; },
+            ms(2000)));
+        CHECK(wait_until([&] { return observer.count() == 2; }, ms(2000)));
+        std::this_thread::sleep_for(
+            ms(500));  // give t1's stale in-flight completion time to (not) land
+        CHECK(observer.count() == 2);
+        CHECK(slow->calls.load() == 1);  // t2 was never dispatched to the model
+
+        {
+            auto seen = observer.snapshot();
+            CHECK(seen.size() == 2);
+            bool sawT1 = false;
+            bool sawT2 = false;
+            for (const CANFrame& frame : seen) {
+                if (frame.target_id == 2) {
+                    sawT1 = true;
+                    CHECK(frame.task_id == t1);
+                    CHECK(frame.prompt == "[error] task stopped before completion");
+                } else if (frame.target_id == 3) {
+                    sawT2 = true;
+                    CHECK(frame.task_id == t2);
+                    CHECK(frame.prompt == "[error] task cancelled by emergency stop");
+                }
+            }
+            CHECK(sawT1);
+            CHECK(sawT2);
+        }
+        {
+            auto history = worker.finished_history();
+            CHECK(history.size() == 2);
+            if (history.size() == 2) {
+                CHECK(history[0].taskID == t1);
+                CHECK(history[0].outcome == AgentNode::TaskOutcome::Stopped);
+                CHECK(history[1].taskID == t2);
+                CHECK(history[1].outcome == AgentNode::TaskOutcome::Cancelled);
+            }
+        }
+    }
+
     // --- D: async failure emits [error] and the agent recovers ---
     {
         CANBus bus("AsyncBusD");
