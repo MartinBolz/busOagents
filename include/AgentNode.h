@@ -196,7 +196,7 @@ private:
     int next_task_id = 0;
 
     // bus thread only (tick/sync mode: main thread)
-    std::queue<CANFrame> taskqueue;
+    std::deque<CANFrame> taskqueue;
 
     // bus thread only (tick/sync mode: main thread)
     //this vector stores all the messages from the bus that were processed by the Agent

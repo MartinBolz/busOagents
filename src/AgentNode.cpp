@@ -66,7 +66,7 @@ void AgentNode::handle_new_task(const CANFrame& frame){
         return;
     }
     
-    taskqueue.push(frame);
+    taskqueue.push_back(frame);
 
     std::cout << getName()
     << " queued task "
@@ -87,9 +87,9 @@ void AgentNode::resetAgent(){
 void AgentNode::emegencyResetAgent(){
     resetAgent();
     while (!taskqueue.empty()){
-        taskqueue.pop();
+        taskqueue.pop_front();
     }
-    
+
 }
 
 //stop everything on the bus and reset agents
@@ -129,7 +129,7 @@ void AgentNode::handle_emergency_stop(const CANFrame& frame){
                          queued.task_id, "[error] task cancelled by emergency stop");
         }
         recordOutcome(queued.task_id, TaskOutcome::Cancelled);
-        taskqueue.pop();
+        taskqueue.pop_front();
     }
 
     currentState = NodeState::Stopping;
@@ -156,9 +156,23 @@ void AgentNode::handle_stop_task(const CANFrame& frame){
         return;
     }
 
-    //dont stop my current task matches if it doesn't match my taskID 
-    if (frame.task_id != myTaskID()){
-        return;
+    // Not the active task: it may still be waiting in the queue.
+    if (frame.task_id != myTaskID()) {
+        for (auto it = taskqueue.begin(); it != taskqueue.end(); ++it) {
+            if (it->task_id != frame.task_id) {
+                continue;
+            }
+            std::cout << getName() << " cancelled queued task "
+                      << it->task_id << std::endl;
+            if (llm) {
+                create_frame(it->sender, CANFrame::MsgType::AgentResult,
+                             it->task_id, "[error] task cancelled while queued");
+            }
+            recordOutcome(it->task_id, TaskOutcome::Cancelled);
+            taskqueue.erase(it);
+            return;
+        }
+        return;  // unknown id: silent no-op, as for a wrong active id
     }
     currentState = NodeState::Stopping;
 
@@ -277,7 +291,7 @@ void AgentNode::runNextTask(){
     }
 
     CANFrame nextFrame = taskqueue.front();
-    taskqueue.pop();
+    taskqueue.pop_front();
 
     handle_new_task(nextFrame);
 }
@@ -322,7 +336,7 @@ void AgentNode::executeCurrentTask() {
             break;
         }
         CANFrame nextFrame = taskqueue.front();
-        taskqueue.pop();
+        taskqueue.pop_front();
         startTask(nextFrame);
     }
 }
@@ -379,7 +393,7 @@ bool AgentNode::dispatchAsyncTask(){
             return firstTaskQueued;
         }
         CANFrame nextFrame = taskqueue.front();
-        taskqueue.pop();
+        taskqueue.pop_front();
         startTask(nextFrame);
         // Loop back and try to enqueue this next task.
     }

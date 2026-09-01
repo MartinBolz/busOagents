@@ -662,6 +662,99 @@ int main() {
         }
     }
 
+    // --- K: stop_task cancels a QUEUED task without ever dispatching it to
+    // the model, while the currently active task keeps running undisturbed.
+    // A wrong task ID that matches neither the active task nor anything in
+    // the queue is a silent no-op — no result, no history entry. ---
+    {
+        CANBus bus("AsyncBusK");
+        ThreadPool pool(2);
+        auto slow = std::make_shared<FakeLLMClient>(
+            LLMClient::Result{true, "", ""}, ms(300));  // content unused; see FakeLLMClient
+        AgentNode worker(1, "Worker", slow, &pool);
+        AgentNode human(2, "Human");
+        ResultObserver observer;
+        bus.connect_node(&worker);
+        bus.connect_node(&human);
+        bus.connect_node(&observer);
+        ShutdownGuard guard{pool, bus};
+        bus.start();
+
+        int t1 = human.new_task(1, "first");
+        CHECK(wait_until([&] { return slow->calls.load() == 1; }, ms(2000)));
+
+        // Negative: an unknown task ID matches neither the active task nor
+        // the (currently empty) queue — silent no-op, t1 keeps running.
+        human.stop_task(1, 9999);
+        std::this_thread::sleep_for(
+            ms(150));  // give a stray result/history entry time to (not) appear
+        CHECK(observer.count() == 0);
+        CHECK(worker.finished_history().empty());
+        CHECK(worker.state() == AgentNode::NodeState::Working);
+        CHECK(slow->calls.load() == 1);
+
+        int t2 = human.new_task(1, "second");  // queues behind t1 (worker is Working)
+
+        // Same arbitration-race reasoning as Scenario E's comment: let t2's
+        // NewTask frame land and get queued before stop_task (higher
+        // priority in arbitration) is sent, so it can't arbitrate first.
+        std::this_thread::sleep_for(ms(50));
+
+        human.stop_task(1, t2);
+
+        // The cancel is synchronous on the bus thread once the StopTask
+        // frame is processed — it does not wait for t1 to finish.
+        CHECK(wait_until([&] { return observer.count() == 1; }, ms(2000)));
+        {
+            auto seen = observer.snapshot();
+            CHECK(seen.size() == 1);
+            if (!seen.empty()) {
+                CHECK(seen[0].target_id == 2);
+                CHECK(seen[0].sender == 1);
+                CHECK(seen[0].task_id == t2);
+                CHECK(seen[0].prompt == "[error] task cancelled while queued");
+            }
+        }
+        // t1 is still running; t2 was never dispatched to the model.
+        CHECK(worker.state() == AgentNode::NodeState::Working);
+        CHECK(slow->calls.load() == 1);
+
+        // t1 now finishes normally.
+        CHECK(wait_until([&] { return observer.count() == 2; }, ms(3000)));
+        CHECK(wait_until(
+            [&] { return worker.state() == AgentNode::NodeState::Idle; },
+            ms(1000)));
+        std::this_thread::sleep_for(
+            ms(500));  // give a stray THIRD result time to (not) appear
+        {
+            auto seen = observer.snapshot();
+            CHECK(seen.size() == 2);
+            bool sawT1 = false;
+            bool sawT2 = false;
+            for (const CANFrame& frame : seen) {
+                if (frame.task_id == t1) {
+                    sawT1 = true;
+                    CHECK(frame.prompt == "answer: first");
+                } else if (frame.task_id == t2) {
+                    sawT2 = true;
+                    CHECK(frame.prompt == "[error] task cancelled while queued");
+                }
+            }
+            CHECK(sawT1);
+            CHECK(sawT2);
+        }
+        {
+            auto history = worker.finished_history();
+            CHECK(history.size() == 2);
+            if (history.size() == 2) {
+                CHECK(history[0].taskID == t2);
+                CHECK(history[0].outcome == AgentNode::TaskOutcome::Cancelled);
+                CHECK(history[1].taskID == t1);
+                CHECK(history[1].outcome == AgentNode::TaskOutcome::Completed);
+            }
+        }
+    }
+
     if (failures == 0) std::printf("async_agent_test: all checks passed\n");
     return failures == 0 ? 0 : 1;
 }
