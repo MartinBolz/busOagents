@@ -84,6 +84,35 @@ private:
     mutable std::vector<std::string> prompts_;
 };
 
+// Fake model whose outcome is keyed off the PROMPT rather than fixed at
+// construction — Scenario J needs one client that scripts a
+// Completed/Failed/Stopped sequence across three tasks. A prompt containing
+// "fail" returns Result{false, "", "boom"}; every other prompt returns
+// Result{true, "answer: " + prompt, ""} (same echo convention as
+// FakeLLMClient, so a test can tell which call's result landed).
+class ScriptedLLMClient : public LLMClient {
+public:
+    explicit ScriptedLLMClient(std::chrono::milliseconds delay)
+        : LLMClient(LLMConfig{"http://fake", "", "fake-model", 1000}),
+          delay_(delay) {}
+
+    Result complete(const std::string& prompt) const override {
+        entered = true;
+        ++calls;
+        std::this_thread::sleep_for(delay_);
+        if (prompt.find("fail") != std::string::npos) {
+            return Result{false, "", "boom"};
+        }
+        return Result{true, "answer: " + prompt, ""};
+    }
+
+    mutable std::atomic<bool> entered{false};
+    mutable std::atomic<int> calls{0};
+
+private:
+    std::chrono::milliseconds delay_;
+};
+
 // Thread-safe AgentResult recorder (receive_frame runs on the bus thread).
 class ResultObserver : public CANNode {
 public:
@@ -228,15 +257,33 @@ int main() {
         ShutdownGuard guard{pool, bus};
         bus.start();
 
-        human.new_task(1, "doomed");
+        int doomed = human.new_task(1, "doomed");
         CHECK(wait_until([&] { return slow->entered.load(); }, ms(2000)));
         human.emergencyStop();
 
         CHECK(wait_until(
             [&] { return worker.state() == AgentNode::NodeState::Idle; },
             ms(2000)));
-        std::this_thread::sleep_for(ms(600));  // give a wrong result time to (not) appear
-        CHECK(observer.count() == 0);
+        std::this_thread::sleep_for(
+            ms(600));  // give a second (stale) result time to (not) appear
+        CHECK(wait_until([&] { return observer.count() == 1; }, ms(1000)));
+        {
+            auto seen = observer.snapshot();
+            CHECK(seen.size() == 1);
+            if (!seen.empty()) {
+                CHECK(seen[0].target_id == 2);
+                CHECK(seen[0].task_id == doomed);
+                CHECK(seen[0].prompt.rfind("[error]", 0) == 0);
+            }
+        }
+        {
+            auto history = worker.finished_history();
+            CHECK(history.size() == 1);
+            if (!history.empty()) {
+                CHECK(history[0].taskID == doomed);
+                CHECK(history[0].outcome == AgentNode::TaskOutcome::Stopped);
+            }
+        }
     }
 
     // --- D: async failure emits [error] and the agent recovers ---
@@ -294,22 +341,44 @@ int main() {
         human.stop_task(1, task1);
 
         // stop_task resets the agent (bumping the generation) and
-        // immediately auto-starts task2 via runNextTask().
+        // immediately auto-starts task2 via runNextTask(). task1 now
+        // reports an [error] "stopped" result of its own (Task 1) instead
+        // of vanishing silently, so TWO results land: task1's stop result
+        // and task2's eventual success.
         CHECK(wait_until([&] { return slow->calls.load() == 2; }, ms(2000)));
-        CHECK(wait_until([&] { return observer.count() == 1; }, ms(3000)));
-        std::this_thread::sleep_for(
-            ms(500));  // give task1's late completion time to (not) land
-        {
-            auto seen = observer.snapshot();
-            CHECK(seen.size() == 1);
-            if (!seen.empty()) {
-                CHECK(seen[0].task_id == task2);
-                CHECK(seen[0].task_id != task1);
-            }
-        }
+        CHECK(wait_until([&] { return observer.count() == 2; }, ms(3000)));
         CHECK(wait_until(
             [&] { return worker.state() == AgentNode::NodeState::Idle; },
-            ms(1000)));
+            ms(2000)));  // task2 must finish before the late-arrival settle below
+        std::this_thread::sleep_for(
+            ms(500));  // give a stray THIRD result time to (not) appear
+        {
+            auto seen = observer.snapshot();
+            CHECK(seen.size() == 2);
+            bool sawTask1 = false;
+            bool sawTask2 = false;
+            for (const CANFrame& frame : seen) {
+                if (frame.task_id == task1) {
+                    sawTask1 = true;
+                    CHECK(frame.prompt.rfind("[error]", 0) == 0);
+                } else if (frame.task_id == task2) {
+                    sawTask2 = true;
+                    CHECK(frame.prompt == "answer: second");
+                }
+            }
+            CHECK(sawTask1);
+            CHECK(sawTask2);
+        }
+        {
+            auto history = worker.finished_history();
+            CHECK(history.size() == 2);
+            if (history.size() == 2) {
+                CHECK(history[0].taskID == task1);
+                CHECK(history[0].outcome == AgentNode::TaskOutcome::Stopped);
+                CHECK(history[1].taskID == task2);
+                CHECK(history[1].outcome == AgentNode::TaskOutcome::Completed);
+            }
+        }
     }
 
     // --- F: ReplaceTask mid-flight bumps the generation and re-dispatches
@@ -511,6 +580,86 @@ int main() {
         CHECK(observer.count() == 1);
 
         bus.stop();
+    }
+
+    // --- J: lifecycle history — a Completed task, a Failed task, and a
+    // Stopped task, all on one worker, each recording its terminal outcome
+    // in finish order while also emitting exactly one AgentResult apiece.
+    // This is the cross-check for Task 1: finished_history() must agree
+    // with what actually got reported to the requester. ---
+    {
+        CANBus bus("AsyncBusJ");
+        ThreadPool pool(2);
+        auto scripted = std::make_shared<ScriptedLLMClient>(ms(300));
+        AgentNode worker(1, "Worker", scripted, &pool);
+        AgentNode human(2, "Human");
+        ResultObserver observer;
+        bus.connect_node(&worker);
+        bus.connect_node(&human);
+        bus.connect_node(&observer);
+        ShutdownGuard guard{pool, bus};
+        bus.start();
+
+        // t1: succeeds. Dispatched and awaited to completion before t2 so
+        // the finish order below is deterministic.
+        int t1 = human.new_task(1, "succeed please");
+        CHECK(wait_until([&] { return observer.count() == 1; }, ms(3000)));
+        CHECK(wait_until(
+            [&] { return worker.state() == AgentNode::NodeState::Idle; },
+            ms(1000)));
+
+        // t2: fails ("fail" in the prompt trips the canned failure).
+        int t2 = human.new_task(1, "please fail this one");
+        CHECK(wait_until([&] { return observer.count() == 2; }, ms(3000)));
+        CHECK(wait_until(
+            [&] { return worker.state() == AgentNode::NodeState::Idle; },
+            ms(1000)));
+
+        // t3: stopped mid-flight via a plain (non-emergency) stop_task.
+        int t3 = human.new_task(1, "slow one, uninterrupted by this prompt");
+        CHECK(wait_until([&] { return scripted->calls.load() == 3; }, ms(2000)));
+        human.stop_task(1, t3);
+
+        CHECK(wait_until([&] { return observer.count() == 3; }, ms(3000)));
+        CHECK(wait_until(
+            [&] { return worker.state() == AgentNode::NodeState::Idle; },
+            ms(1000)));
+        std::this_thread::sleep_for(
+            ms(500));  // give t3's stale in-flight completion time to (not) land
+        CHECK(observer.count() == 3);
+
+        {
+            auto seen = observer.snapshot();
+            CHECK(seen.size() == 3);
+            bool sawT1 = false, sawT2 = false, sawT3 = false;
+            for (const CANFrame& frame : seen) {
+                if (frame.task_id == t1) {
+                    sawT1 = true;
+                    CHECK(frame.prompt == "answer: succeed please");
+                } else if (frame.task_id == t2) {
+                    sawT2 = true;
+                    CHECK(frame.prompt == "[error] boom");
+                } else if (frame.task_id == t3) {
+                    sawT3 = true;
+                    CHECK(frame.prompt.rfind("[error]", 0) == 0);
+                }
+            }
+            CHECK(sawT1);
+            CHECK(sawT2);
+            CHECK(sawT3);
+        }
+        {
+            auto history = worker.finished_history();
+            CHECK(history.size() == 3);
+            if (history.size() == 3) {
+                CHECK(history[0].taskID == t1);
+                CHECK(history[0].outcome == AgentNode::TaskOutcome::Completed);
+                CHECK(history[1].taskID == t2);
+                CHECK(history[1].outcome == AgentNode::TaskOutcome::Failed);
+                CHECK(history[2].taskID == t3);
+                CHECK(history[2].outcome == AgentNode::TaskOutcome::Stopped);
+            }
+        }
     }
 
     if (failures == 0) std::printf("async_agent_test: all checks passed\n");

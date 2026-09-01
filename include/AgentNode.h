@@ -63,6 +63,17 @@ public:
     // Current lifecycle state, exposed for tests and monitoring.
     NodeState state() const;
 
+    // Terminal outcome of a task this agent finished with, in finish order.
+    enum class TaskOutcome { Completed, Failed, Stopped, Cancelled };
+    struct FinishedTask {
+        int taskID;
+        TaskOutcome outcome;
+    };
+
+    // Thread-safe snapshot of every task this agent has finished with, in
+    // finish order. The bus thread appends; any thread may read.
+    std::vector<FinishedTask> finished_history() const;
+
 private:
     // Runs the active task through the LLM, reports the result to the
     // task's sender, then completes and iteratively drains the queue.
@@ -81,6 +92,14 @@ private:
     // just-finished task is emitted by the caller, executeCurrentTask,
     // which also drives the next queued task.
     void completeCurrentTask();
+
+    // Bus-thread side: append a terminal outcome to the history.
+    void recordOutcome(int taskID, TaskOutcome outcome);
+
+    // Guards finishedTasks — written on the bus thread, read via
+    // finished_history() from any thread (same pattern as completions).
+    mutable std::mutex historyMutex;
+    std::vector<FinishedTask> finishedTasks;
 
     //these handles are for reacting to a frame and to are dispatched by process frame!
     void handle_new_task(const CANFrame& frame);

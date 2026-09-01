@@ -93,6 +93,24 @@ int main() {
         CHECK(fake->prompts.size() == 2);
         CHECK(worker.state() == AgentNode::NodeState::Idle);
         CHECK(bus.state() == BusState::Idle);
+
+        // History records both finished tasks. Which of task1/task2 the bus
+        // arbitrates first is unspecified (see the same-priority NOTE
+        // above), so — like the AgentResult check above — this is
+        // order-agnostic rather than asserting a fixed index.
+        {
+            auto history = worker.finished_history();
+            CHECK(history.size() == 2);
+            bool sawTask1 = false;
+            bool sawTask2 = false;
+            for (const auto& entry : history) {
+                CHECK(entry.outcome == AgentNode::TaskOutcome::Completed);
+                if (entry.taskID == task1) sawTask1 = true;
+                if (entry.taskID == task2) sawTask2 = true;
+            }
+            CHECK(sawTask1);
+            CHECK(sawTask2);
+        }
     }
 
     // --- Failure path: error reported, agent recovers to Idle ---
@@ -107,12 +125,21 @@ int main() {
         bus.connect_node(&human);
         bus.connect_node(&observer);
 
-        human.new_task(1, "doomed prompt");
+        int task = human.new_task(1, "doomed prompt");
         drain(bus, 8);
 
         CHECK(observer.results.size() == 1);
         CHECK(observer.results[0].prompt.rfind("[error]", 0) == 0);
         CHECK(worker.state() == AgentNode::NodeState::Idle);
+
+        {
+            auto history = worker.finished_history();
+            CHECK(history.size() == 1);
+            if (!history.empty()) {
+                CHECK(history[0].taskID == task);
+                CHECK(history[0].outcome == AgentNode::TaskOutcome::Failed);
+            }
+        }
     }
 
     // --- No client: behavior unchanged (stays Working, no result) ---
@@ -130,6 +157,9 @@ int main() {
 
         CHECK(observer.results.empty());
         CHECK(worker.state() == AgentNode::NodeState::Working);
+        // Offline agents never finish a task (there is no llm to run it
+        // against), so nothing is ever recorded.
+        CHECK(worker.finished_history().empty());
     }
 
     if (failures == 0) {

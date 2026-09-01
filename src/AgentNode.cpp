@@ -18,6 +18,16 @@ AgentNode::NodeState AgentNode::state() const {
     return currentState;
 }
 
+std::vector<AgentNode::FinishedTask> AgentNode::finished_history() const {
+    std::lock_guard<std::mutex> lock(historyMutex);
+    return finishedTasks;
+}
+
+void AgentNode::recordOutcome(int taskID, TaskOutcome outcome) {
+    std::lock_guard<std::mutex> lock(historyMutex);
+    finishedTasks.push_back(FinishedTask{taskID, outcome});
+}
+
 //sending new task to an a target on the bus
 int AgentNode::new_task(int target, const std::string& prompt) {
     int taskID = nextTask();
@@ -96,12 +106,33 @@ void AgentNode::handle_emergency_stop(const CANFrame& frame){
         return;
     }
     
-    currentState = NodeState::Stopping;
-
-    std::cout << getName() 
-    << " Emergency Stopped Exececution " 
+    std::cout << getName()
+    << " Emergency Stopped Exececution "
     << currentTaskID << std::endl;
 
+    // Checked BEFORE currentState flips to Stopping below, so this reflects
+    // whether a real task was actually active — an idle agent hit by a
+    // broadcast emergency stop has nothing to report or record.
+    if (currentState == NodeState::Working) {
+        if (llm) {
+            create_frame(currentTaskSender, CANFrame::MsgType::AgentResult,
+                         currentTaskID, "[error] task stopped before completion");
+        }
+        recordOutcome(currentTaskID, TaskOutcome::Stopped);
+    }
+    // Queued tasks never started; tell each requester rather than
+    // silently vanishing them.
+    while (!taskqueue.empty()) {
+        const CANFrame& queued = taskqueue.front();
+        if (llm) {
+            create_frame(queued.sender, CANFrame::MsgType::AgentResult,
+                         queued.task_id, "[error] task cancelled by emergency stop");
+        }
+        recordOutcome(queued.task_id, TaskOutcome::Cancelled);
+        taskqueue.pop();
+    }
+
+    currentState = NodeState::Stopping;
     emegencyResetAgent();
 
 }
@@ -131,9 +162,15 @@ void AgentNode::handle_stop_task(const CANFrame& frame){
     }
     currentState = NodeState::Stopping;
 
-    std::cout << getName() 
-    << " stopping exececution " 
+    std::cout << getName()
+    << " stopping exececution "
     << currentTaskID << std::endl;
+
+    if (llm) {
+        create_frame(currentTaskSender, CANFrame::MsgType::AgentResult,
+                     currentTaskID, "[error] task stopped before completion");
+    }
+    recordOutcome(currentTaskID, TaskOutcome::Stopped);
 
     resetAgent();
 
@@ -246,11 +283,14 @@ void AgentNode::runNextTask(){
 }
 
 void AgentNode::completeCurrentTask() {
+    currentState = NodeState::Completed;
+
     std::cout << getName()
               << " completed task "
               << currentTaskID
               << std::endl;
 
+    recordOutcome(currentTaskID, TaskOutcome::Completed);
     resetAgent();
 }
 
@@ -268,10 +308,12 @@ void AgentNode::executeCurrentTask() {
                          currentTaskID, result.content);
             completeCurrentTask();
         } else {
+            currentState = NodeState::Error;
             std::cout << getName() << " task " << currentTaskID
                       << " failed: " << result.error << std::endl;
             create_frame(currentTaskSender, CANFrame::MsgType::AgentResult,
                          currentTaskID, "[error] " + result.error);
+            recordOutcome(currentTaskID, TaskOutcome::Failed);
             // One bad task must not brick the agent: recover and keep going.
             resetAgent();
         }
@@ -324,11 +366,13 @@ bool AgentNode::dispatchAsyncTask(){
         // is accurate whether or not an earlier call for this same task
         // already ran (e.g. a ReplaceTask re-dispatch) — either way, no
         // result is now coming.
+        currentState = NodeState::Error;
         std::cout << getName() << " task " << currentTaskID
                   << " abandoned: agent shutting down" << std::endl;
         create_frame(currentTaskSender, CANFrame::MsgType::AgentResult,
                      currentTaskID,
                      "[error] agent shutting down; task abandoned without a result");
+        recordOutcome(currentTaskID, TaskOutcome::Failed);
         resetAgent();
 
         if (taskqueue.empty()) {
@@ -396,10 +440,12 @@ void AgentNode::handle_async_completion(){
                          currentTaskID, result.content);
             completeCurrentTask();
         } else {
+            currentState = NodeState::Error;
             std::cout << getName() << " task " << currentTaskID
                       << " failed: " << result.error << std::endl;
             create_frame(currentTaskSender, CANFrame::MsgType::AgentResult,
                          currentTaskID, "[error] " + result.error);
+            recordOutcome(currentTaskID, TaskOutcome::Failed);
             resetAgent();
         }
 
