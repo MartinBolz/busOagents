@@ -10,16 +10,21 @@
 #include "../include/CANBus.h"
 #include "../include/CANNode.h"
 
+#include <cassert>
 #include <iostream>
 
 
 CANBus::CANBus(std::string name) {
     myState = BusState::Idle;
     BusName = name;
-    
+
 }
 
+// connectedNodes is unsynchronized: it must be fully built before the bus
+// thread starts iterating it in broadcast_frame()/nodesProcessMsg(), so
+// every connect_node() call must happen before start().
 void CANBus::connect_node(CANNode* node) {
+    assert(!isRunning());
     connectedNodes.push_back(node);
     node->connectBus(this);
 }
@@ -48,21 +53,27 @@ void CANBus::broadcast_frame(const CANFrame& frame) {
 }
 
 //this is how the system moves
+//tick mode must not be mixed with the bus thread: tick() drives myState
+//and the arbitration queue from the caller's thread with no locking beyond
+//the arbitration check below, which the bus thread's run_loop() would race.
 void CANBus::tick(){
+    assert(!isRunning());
     switch(myState){
 
-        //if the bus is idle start transmitting 
-        case BusState::Idle: 
-            //if there are no messages return
-            if (arbitration.empty()){
-                return;
+        //if the bus is idle start transmitting
+        case BusState::Idle:
+            {
+                std::lock_guard<std::mutex> lock(busMutex);
+                if (arbitration.empty()){
+                    return;
+                }
             }
             myState = BusState::Transmitting;
             transmit();
             return;
 
         //each node processes whats inside its message queue.
-        //then all agent updates its status depending on the message that was sent. 
+        //then all agent updates its status depending on the message that was sent.
         case BusState::NodesProcessing:
             //nodes all process one queued frame
             nodesProcessMsg();
@@ -76,10 +87,18 @@ void CANBus::tick(){
 }
 
 void CANBus::transmit(){
-    //pull most important message from msg priority queue and remove it
-    broadcast_frame(arbitration.top());
-    arbitration.pop();
-    
+    CANFrame frame;
+    {
+        std::lock_guard<std::mutex> lock(busMutex);
+        if (arbitration.empty()){
+            myState = BusState::Idle;
+            return;
+        }
+        frame = arbitration.top();
+        arbitration.pop();
+    }
+    broadcast_frame(frame);
+
     //updating the state to NodesProcessing on next tick
     myState = BusState::NodesProcessing;
 }
@@ -93,13 +112,18 @@ void CANBus::nodesProcessMsg(){
 
 
 //arbitrate the frame depending on the MsgType this is because arbitration is a priority queue.
+//Thread-safe: this is the one entry point worker and main threads share.
 void CANBus::arbitrate(const CANFrame &frame){
-    std::cout << BusName 
-    << " arbitrated frame " 
-    << std::hex << static_cast<uint16_t>(frame.identifier) << std::dec 
-    << " from " << frame.sender << std::endl;
+    {
+        std::lock_guard<std::mutex> lock(busMutex);
+        arbitration.push(frame);
+    }
+    busCv.notify_one();
 
-    arbitration.push(frame);
+    std::cout << BusName
+    << " arbitrated frame "
+    << std::hex << static_cast<uint16_t>(frame.identifier) << std::dec
+    << " from " << frame.sender << std::endl;
 }
 
 BusState CANBus::state() const{
@@ -134,4 +158,83 @@ void CANBus::CANBusPrint(){
         std::cout << "\t name: " <<  node->getName() << "  id: " << node->getID() << std::endl;
     }
     std::cout << std::endl;
+}
+
+CANBus::~CANBus(){
+    stop();
+}
+
+void CANBus::start(){
+    if (threadRunning.exchange(true)){
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(busMutex);
+        stopping = false;
+    }
+    busThread = std::thread(&CANBus::run_loop, this);
+}
+
+void CANBus::stop(){
+    if (!threadRunning.load()){
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(busMutex);
+        stopping = true;
+    }
+    busCv.notify_all();
+    if (busThread.joinable()){
+        busThread.join();
+    }
+    threadRunning.store(false);
+}
+
+bool CANBus::isRunning() const{
+    return threadRunning.load();
+}
+
+void CANBus::post_ready(CANNode* node){
+    {
+        std::lock_guard<std::mutex> lock(busMutex);
+        readyNodes.push_back(node);
+    }
+    busCv.notify_one();
+}
+
+//The always-on loop: sleep until a frame or a finished async job arrives,
+//handle it, sleep again. Node state is only ever touched from this thread,
+//and the mutex is RELEASED around every callback so nodes can arbitrate
+//new frames without deadlocking.
+void CANBus::run_loop(){
+    std::unique_lock<std::mutex> lock(busMutex);
+    while (true){
+        busCv.wait(lock, [this]{
+            return stopping || !arbitration.empty() || !readyNodes.empty();
+        });
+        if (stopping){
+            myState = BusState::Idle;
+            return;
+        }
+
+        while (!readyNodes.empty()){
+            CANNode* node = readyNodes.front();
+            readyNodes.pop_front();
+            lock.unlock();
+            node->handle_async_completion();
+            lock.lock();
+        }
+
+        if (!arbitration.empty()){
+            CANFrame frame = arbitration.top();
+            arbitration.pop();
+            lock.unlock();
+            myState = BusState::Transmitting;
+            broadcast_frame(frame);
+            myState = BusState::NodesProcessing;
+            nodesProcessMsg();
+            myState = BusState::Idle;
+            lock.lock();
+        }
+    }
 }

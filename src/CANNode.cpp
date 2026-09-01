@@ -117,3 +117,12 @@ const std::string& CANNode::getBusName() const{
 int CANNode::getID() const {
     return id;
 }
+
+void CANNode::handle_async_completion(){
+}
+
+void CANNode::signal_async_ready(){
+    if (bus){
+        bus->post_ready(this);
+    }
+}
