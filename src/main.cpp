@@ -36,19 +36,19 @@ extern "C" void handle_sigint(int){
     g_interrupted.store(true);
 }
 
-// Sees every frame on the bus; flips when the demo's result is delivered,
-// so the wait loop below cannot miss a fast Working->Idle transition.
+// Sees every frame on the bus; counts AgentResult frames so the demo's
+// wait loop cannot miss a fast Working->Idle transition on either task.
 class DemoResultWatcher : public CANNode {
 public:
     DemoResultWatcher() : CANNode(998, "ResultWatcher") {}
 
     void receive_frame(const CANFrame& frame) override {
         if (frame.identifier == CANFrame::MsgType::AgentResult) {
-            gotResult.store(true);
+            resultCount.fetch_add(1);
         }
     }
 
-    std::atomic<bool> gotResult{false};
+    std::atomic<int> resultCount{0};
 };
 
 // Runs when LLM_BASE_URL/LLM_MODEL are configured: the always-on bus
@@ -87,23 +87,27 @@ int run_llm_demo(std::shared_ptr<const LLMClient> llm) {
         }
     } shutdownGuard{pool, bus};
 
-    print_test("LIVE LLM DEMO: ALWAYS-ON BUS, ONE TASK (CTRL-C TO STOP)");
+    print_test("LIVE LLM DEMO: ALWAYS-ON BUS, TWO TASKS (CTRL-C TO STOP)");
 
     bus.start();
     human.new_task(
         worker.getID(),
         "In one short sentence, say something interesting about beer."
     );
+    human.new_task(
+        worker.getID(),
+        "In one short sentence, name a classic beer style."
+    );
 
-    // Wait for the worker to pick the task up and finish it (or Ctrl-C /
+    // Wait for both tasks to complete (or Ctrl-C /
     // a 90s safety deadline, comfortably above any configured timeout).
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(90);
-    while (!g_interrupted.load() && !watcher.gotResult.load() &&
+    while (!g_interrupted.load() && watcher.resultCount.load() < 2 &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-    // Let the result frame reach the requester before shutting down.
+    // Let the result frames reach the requester before shutting down.
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
 
     std::cout << "shutting down (waiting for any in-flight model call)..."
@@ -116,6 +120,16 @@ int run_llm_demo(std::shared_ptr<const LLMClient> llm) {
     std::signal(SIGINT, SIG_DFL);
     pool.shutdown();
     bus.stop();
+
+    print_test("TASK LIFECYCLE SUMMARY");
+    for (const AgentNode::FinishedTask& finished : worker.finished_history()) {
+        std::cout << "task " << finished.taskID << " -> "
+                  << (finished.outcome == AgentNode::TaskOutcome::Completed ? "completed"
+                      : finished.outcome == AgentNode::TaskOutcome::Failed  ? "failed"
+                      : finished.outcome == AgentNode::TaskOutcome::Stopped ? "stopped"
+                                                                            : "cancelled")
+                  << std::endl;
+    }
 
     print_test("LIVE DEMO COMPLETE");
     return 0;
