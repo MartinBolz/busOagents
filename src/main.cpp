@@ -70,6 +70,23 @@ int run_llm_demo(std::shared_ptr<const LLMClient> llm) {
     bus.connect_node(&logger);
     bus.connect_node(&watcher);
 
+    // Declared last so it is destroyed FIRST on unwind: guarantees
+    // pool.shutdown() then bus.stop() run before worker/human/logger/
+    // watcher are destroyed no matter how this function exits (today that's
+    // always the fall-through below, but an exception or a future early
+    // return would otherwise destroy the nodes while jobs captured on the
+    // pool, or the bus thread, still reference them). Both calls are
+    // idempotent, so the explicit calls at the end of the normal path are
+    // harmless double-calls, not bugs.
+    struct ShutdownGuard {
+        ThreadPool& pool;
+        CANBus& bus;
+        ~ShutdownGuard() {
+            pool.shutdown();
+            bus.stop();
+        }
+    } shutdownGuard{pool, bus};
+
     print_test("LIVE LLM DEMO: ALWAYS-ON BUS, ONE TASK (CTRL-C TO STOP)");
 
     bus.start();
@@ -89,6 +106,8 @@ int run_llm_demo(std::shared_ptr<const LLMClient> llm) {
     // Let the result frame reach the requester before shutting down.
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
 
+    std::cout << "shutting down (waiting for any in-flight model call)..."
+              << std::endl;
     pool.shutdown();
     bus.stop();
 

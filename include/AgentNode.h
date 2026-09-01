@@ -71,6 +71,7 @@ private:
 
     std::shared_ptr<const LLMClient> llm;
 
+    // bus thread only (tick/sync mode: main thread)
     // Who assigned the active task; AgentResult frames go back to them.
     int currentTaskSender = -1;
 
@@ -121,6 +122,7 @@ private:
     // order rule: pool.shutdown() runs before agents are destroyed.
     ThreadPool* pool = nullptr;
 
+    // bus thread only (tick/sync mode: main thread)
     // Bumped by resetAgent() on the bus thread; a completion stamped with
     // an older generation belongs to a stopped task and is discarded.
     int taskGeneration = 0;
@@ -132,17 +134,22 @@ private:
     //used for keeping state
     std::atomic<NodeState> currentState{NodeState::Idle};
 
-    //currentTaskID gets assigned when it receives a task
-    int currentTaskID = -1;
+    // currentTaskID gets assigned when it receives a task. Public senders
+    // (e.g. replace_task -> myTaskID()) read this from the calling thread
+    // while the bus thread writes it in startTask/resetAgent, so it must
+    // stay atomic like currentState.
+    std::atomic<int> currentTaskID{-1};
 
+    // bus thread only (tick/sync mode: main thread)
     std::string currentPrompt = "";
 
     //this gets incremented when a new_task is called
     int next_task_id = 0;
 
-    
+    // bus thread only (tick/sync mode: main thread)
     std::queue<CANFrame> taskqueue;
 
+    // bus thread only (tick/sync mode: main thread)
     //this vector stores all the messages from the bus that were processed by the Agent
 	std::vector<CANFrame> logProcessedMsgQueue;
 

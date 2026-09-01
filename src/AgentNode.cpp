@@ -172,11 +172,25 @@ void AgentNode::handle_replace_task(const CANFrame &frame){
 
     currentPrompt = frame.prompt;
 
-    std::cout << getName() 
-    << ":: Prompt refined to;  " 
-    << currentPrompt << std::endl;
-
-
+    if (llm && pool) {
+        // A call for the old prompt may already be in flight on a worker.
+        // Bumping the generation routes that stale result into the
+        // existing discard path in handle_async_completion(), and
+        // re-dispatching starts a fresh call for the refined prompt under
+        // the SAME currentTaskID — ReplaceTask refines, it does not
+        // create a new task.
+        ++taskGeneration;
+        dispatchAsyncTask();
+        std::cout << getName()
+        << ":: Prompt refined to;  "
+        << currentPrompt << ", re-dispatched" << std::endl;
+    } else {
+        // Sync mode has no interleaving window: executeCurrentTask() only
+        // reads currentPrompt at the top of its next loop iteration.
+        std::cout << getName()
+        << ":: Prompt refined to;  "
+        << currentPrompt << std::endl;
+    }
 }
 
 int AgentNode::myTaskID(){
@@ -250,10 +264,22 @@ void AgentNode::dispatchAsyncTask(){
     const int generation = taskGeneration;
     const std::string prompt = currentPrompt;
     const std::shared_ptr<const LLMClient> client = llm;
-    pool->enqueue([this, client, prompt, generation]{
+    const bool queued = pool->enqueue([this, client, prompt, generation]{
         LLMClient::Result result = client->complete(prompt);
         deliver_async_result(std::move(result), generation);
     });
+
+    if (!queued) {
+        // The pool has started shutting down: nothing will ever complete
+        // this task, so it must not stay parked in Working forever.
+        std::cout << getName() << " task " << currentTaskID
+                  << " not executed: agent shutting down" << std::endl;
+        create_frame(currentTaskSender, CANFrame::MsgType::AgentResult,
+                     currentTaskID,
+                     "[error] agent shutting down; task not executed");
+        resetAgent();
+        runNextTask();
+    }
 }
 
 //Runs on a pool worker: the ONLY agent state it touches is the mutex-

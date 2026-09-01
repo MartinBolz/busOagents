@@ -36,18 +36,29 @@ bool wait_until(Pred pred, std::chrono::milliseconds limit) {
 // Fake model with a configurable service time. `entered` lets tests wait
 // until the call is genuinely in flight on a worker thread. `calls` counts
 // invocations, for tests that dispatch the same client across more than one
-// task and need to tell those separate calls apart.
+// task and need to tell those separate calls apart. `prompts` records every
+// prompt passed to complete(), in call order — it runs on worker threads,
+// so access is guarded by a mutex.
 class FakeLLMClient : public LLMClient {
 public:
     FakeLLMClient(Result canned, std::chrono::milliseconds delay)
         : LLMClient(LLMConfig{"http://fake", "", "fake-model", 1000}),
           canned_(std::move(canned)), delay_(delay) {}
 
-    Result complete(const std::string&) const override {
+    Result complete(const std::string& prompt) const override {
         entered = true;
         ++calls;
+        {
+            std::lock_guard<std::mutex> lock(promptsMutex_);
+            prompts_.push_back(prompt);
+        }
         std::this_thread::sleep_for(delay_);
         return canned_;
+    }
+
+    std::vector<std::string> prompts() const {
+        std::lock_guard<std::mutex> lock(promptsMutex_);
+        return prompts_;
     }
 
     mutable std::atomic<bool> entered{false};
@@ -56,6 +67,8 @@ public:
 private:
     Result canned_;
     std::chrono::milliseconds delay_;
+    mutable std::mutex promptsMutex_;
+    mutable std::vector<std::string> prompts_;
 };
 
 // Thread-safe AgentResult recorder (receive_frame runs on the bus thread).
@@ -253,6 +266,97 @@ int main() {
             ms(1000)));
 
         pool.shutdown();
+        bus.stop();
+    }
+
+    // --- F: ReplaceTask mid-flight bumps the generation and re-dispatches
+    // with the refined prompt under the SAME task ID, instead of letting
+    // the stale in-flight result land as the task's final answer ---
+    {
+        CANBus bus("AsyncBusF");
+        ThreadPool pool(2);
+        auto slow = std::make_shared<FakeLLMClient>(
+            LLMClient::Result{true, "done", ""}, ms(300));
+        AgentNode worker(1, "Worker", slow, &pool);
+        AgentNode human(2, "Human");
+        ResultObserver observer;
+        bus.connect_node(&worker);
+        bus.connect_node(&human);
+        bus.connect_node(&observer);
+        bus.start();
+
+        int task1 = human.new_task(1, "original prompt");
+        CHECK(wait_until([&] { return slow->calls.load() == 1; }, ms(2000)));
+
+        human.replace_task(1, "refined prompt");
+
+        // The refine must trigger a second dispatch (the stale first call
+        // is left to finish and be discarded).
+        CHECK(wait_until([&] { return slow->calls.load() == 2; }, ms(2000)));
+
+        // Exactly ONE AgentResult must land for task1 — settle well past
+        // both calls' service time and make sure a stray second result
+        // (from the discarded first call) never shows up.
+        CHECK(wait_until([&] { return observer.count() == 1; }, ms(3000)));
+        std::this_thread::sleep_for(ms(500));
+        {
+            auto seen = observer.snapshot();
+            CHECK(seen.size() == 1);
+            if (!seen.empty()) {
+                CHECK(seen[0].task_id == task1);
+                CHECK(seen[0].prompt == "done");
+            }
+        }
+        CHECK(wait_until(
+            [&] { return worker.state() == AgentNode::NodeState::Idle; },
+            ms(1000)));
+        {
+            auto prompts = slow->prompts();
+            CHECK(prompts.size() == 2);
+            if (prompts.size() == 2) {
+                CHECK(prompts[0] == "original prompt");
+                CHECK(prompts[1] == "refined prompt");
+            }
+        }
+
+        pool.shutdown();
+        bus.stop();
+    }
+
+    // --- G: dispatch after pool shutdown must not wedge the agent in
+    // Working forever — the enqueue refusal is reported as an [error]
+    // AgentResult and the agent returns to Idle ---
+    {
+        CANBus bus("AsyncBusG");
+        ThreadPool pool(2);
+        auto fake = std::make_shared<FakeLLMClient>(
+            LLMClient::Result{true, "should never run", ""}, ms(10));
+        AgentNode worker(1, "Worker", fake, &pool);
+        AgentNode human(2, "Human");
+        ResultObserver observer;
+        bus.connect_node(&worker);
+        bus.connect_node(&human);
+        bus.connect_node(&observer);
+        bus.start();
+
+        pool.shutdown();  // pool is down; bus keeps running
+
+        human.new_task(1, "doomed by shutdown");
+
+        CHECK(wait_until([&] { return observer.count() == 1; }, ms(2000)));
+        {
+            auto seen = observer.snapshot();
+            CHECK(seen.size() == 1);
+            if (!seen.empty()) {
+                CHECK(seen[0].target_id == 2);
+                CHECK(seen[0].prompt.rfind("[error]", 0) == 0);
+            }
+        }
+        CHECK(wait_until(
+            [&] { return worker.state() == AgentNode::NodeState::Idle; },
+            ms(1000)));
+        CHECK(fake->calls.load() == 0);  // the model was never actually called
+
         bus.stop();
     }
 

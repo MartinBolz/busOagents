@@ -30,8 +30,9 @@ public:
     ThreadPool(const ThreadPool&) = delete;
     ThreadPool& operator=(const ThreadPool&) = delete;
 
-    //thread-safe; discarded if shutdown has started
-    void enqueue(std::function<void()> job);
+    //thread-safe; discarded (returns false) if shutdown has started,
+    //otherwise queued and returns true.
+    bool enqueue(std::function<void()> job);
 
     //Idempotent: finish in-flight jobs, drop queued ones, join all workers.
     //Single-owner thread only: must not be called concurrently or from

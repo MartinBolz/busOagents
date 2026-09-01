@@ -11,3 +11,15 @@ can_simulator
 
 # Secrets
 .env
+
+# Build artifacts and test binaries (build/*.d, stress_test, and
+# logs/MainBusMessageLog.csv are already tracked in git history — these
+# entries only stop NEW untracked artifacts from being added, they do not
+# untrack existing files).
+build/
+*.d
+*_test
+*_tsan
+*.dSYM/
+logs/
+stress_test

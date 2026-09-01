@@ -10,16 +10,21 @@
 #include "../include/CANBus.h"
 #include "../include/CANNode.h"
 
+#include <cassert>
 #include <iostream>
 
 
 CANBus::CANBus(std::string name) {
     myState = BusState::Idle;
     BusName = name;
-    
+
 }
 
+// connectedNodes is unsynchronized: it must be fully built before the bus
+// thread starts iterating it in broadcast_frame()/nodesProcessMsg(), so
+// every connect_node() call must happen before start().
 void CANBus::connect_node(CANNode* node) {
+    assert(!isRunning());
     connectedNodes.push_back(node);
     node->connectBus(this);
 }
@@ -48,7 +53,11 @@ void CANBus::broadcast_frame(const CANFrame& frame) {
 }
 
 //this is how the system moves
+//tick mode must not be mixed with the bus thread: tick() drives myState
+//and the arbitration queue from the caller's thread with no locking beyond
+//the arbitration check below, which the bus thread's run_loop() would race.
 void CANBus::tick(){
+    assert(!isRunning());
     switch(myState){
 
         //if the bus is idle start transmitting

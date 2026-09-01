@@ -14,15 +14,16 @@ ThreadPool::~ThreadPool(){
     shutdown();
 }
 
-void ThreadPool::enqueue(std::function<void()> job){
+bool ThreadPool::enqueue(std::function<void()> job){
     {
         std::lock_guard<std::mutex> lock(poolMutex);
         if (stopping){
-            return;
+            return false;
         }
         jobs.push_back(std::move(job));
     }
     poolCv.notify_one();
+    return true;
 }
 
 void ThreadPool::shutdown(){

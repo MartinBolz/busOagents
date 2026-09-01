@@ -69,6 +69,8 @@ Debian/Ubuntu).
 In live mode the bus runs as an always-on background thread — no manual
 stepping — and model calls execute on a small worker pool, so a slow or
 hung endpoint never blocks message routing (an emergency stop issued while
-a call is in flight cancels the task and its result is discarded). Ctrl-C
-shuts the demo down cleanly. Run `make tsan` to execute the threaded test
-suite under ThreadSanitizer.
+a call is in flight abandons the task: its result is discarded when the
+call finally returns, but the worker stays occupied with that call until
+it completes or `LLM_TIMEOUT_MS` elapses). Ctrl-C shuts the demo down
+cleanly. Run `make tsan` to execute the threaded test suite under
+ThreadSanitizer.
