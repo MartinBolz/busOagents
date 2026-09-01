@@ -108,6 +108,12 @@ int run_llm_demo(std::shared_ptr<const LLMClient> llm) {
 
     std::cout << "shutting down (waiting for any in-flight model call)..."
               << std::endl;
+    // pool.shutdown() below blocks until any in-flight call returns (up to
+    // LLM_TIMEOUT_MS) — restore the default SIGINT handler now so a second
+    // Ctrl-C during that wait actually aborts the process, instead of
+    // being swallowed by handle_sigint() with no effect until the join
+    // that's already in progress finishes on its own.
+    std::signal(SIGINT, SIG_DFL);
     pool.shutdown();
     bus.stop();
 

@@ -33,7 +33,9 @@ class CANBus{
 	public:
 	//creates a bus with a name given
 	CANBus(std::string name);
-	
+
+	// offline/tick mode only — same caller's-thread contract as
+	// CANNode::NodeInfo(); do not call while the bus thread is running.
 	//prints the bus with the provided display name
 	void CANBusPrint();
 
@@ -42,12 +44,6 @@ class CANBus{
 
 	//places a frame into arbitration priority queue changes the state of the bus
 	void arbitrate(const CANFrame &frame);
-
-	//removes the highest priority frame and broadcasts to all connected nodes
-	void transmit();
-
-	//Allows every connected node to process one queued message
-	void nodesProcessMsg();
 
 	//returns the current state of the bus
 	BusState state() const;
@@ -81,6 +77,11 @@ class CANBus{
 
 	private:
 
+	//removes the highest priority frame and broadcasts to all connected nodes
+	void transmit();
+
+	//Allows every connected node to process one queued message
+	void nodesProcessMsg();
 
 	//this needs to check if the bus is busy and if it is not then it needs to broadcast the frame to all connected nodes.
 	void broadcast_frame(const CANFrame &frame);

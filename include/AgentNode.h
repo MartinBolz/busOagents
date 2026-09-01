@@ -119,7 +119,12 @@ private:
     bool dispatchAsyncTask();
 
     // Worker-thread side: parks the finished result and pokes the bus.
-    void deliver_async_result(LLMClient::Result result, int generation);
+    // taskID is the task this call was dispatched for, stamped at dispatch
+    // time (see dispatchAsyncTask()) — carried through so a discard log in
+    // handle_async_completion() can name the task a thrown-away result
+    // belonged to, even after currentTaskID has already moved on.
+    void deliver_async_result(LLMClient::Result result, int generation,
+                               int taskID);
 
     // Bus-thread side: consumes parked results, reports them to the
     // requester, and starts the next queued task.
@@ -136,15 +141,27 @@ private:
 
     // Guards `completions` — the only agent state a worker thread touches.
     std::mutex completionMutex;
-    std::deque<std::pair<int, LLMClient::Result>> completions;
+
+    // One parked result per finished worker call, in delivery order.
+    struct Completion {
+        int generation;
+        int taskID;
+        LLMClient::Result result;
+    };
+    std::deque<Completion> completions;
 
     //used for keeping state
     std::atomic<NodeState> currentState{NodeState::Idle};
 
-    // currentTaskID gets assigned when it receives a task. Public senders
-    // (e.g. replace_task -> myTaskID()) read this from the calling thread
-    // while the bus thread writes it in startTask/resetAgent, so it must
-    // stay atomic like currentState.
+    // currentTaskID gets assigned when it receives a task. Every current
+    // reader (myTaskID(), used only from handle_stop_task/handle_replace_task)
+    // runs on the bus thread, same as the writers (startTask/resetAgent) —
+    // replace_task() no longer reads it cross-thread since it now takes an
+    // explicit taskID parameter instead of calling myTaskID() on the
+    // sender. Kept atomic anyway, deliberately mirroring currentState: it
+    // costs nothing here, and it means a future public accessor (e.g. an
+    // external "what task is this agent on" query) stays safe by
+    // construction instead of silently reintroducing the same race.
     std::atomic<int> currentTaskID{-1};
 
     // bus thread only (tick/sync mode: main thread)

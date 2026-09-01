@@ -179,7 +179,7 @@ void AgentNode::handle_replace_task(const CANFrame &frame){
 
     currentState = NodeState::Working;
 
-    std::cout << getName() << " old prompt was: " << currentPrompt;
+    std::cout << getName() << " old prompt was: " << currentPrompt << std::endl;
 
     currentPrompt = frame.prompt;
     const std::string refinedPrompt = currentPrompt;
@@ -302,11 +302,12 @@ bool AgentNode::dispatchAsyncTask(){
 
     while (true) {
         const int generation = taskGeneration;
+        const int taskID = currentTaskID;
         const std::string prompt = currentPrompt;
         const std::shared_ptr<const LLMClient> client = llm;
-        const bool queued = pool->enqueue([this, client, prompt, generation]{
+        const bool queued = pool->enqueue([this, client, prompt, generation, taskID]{
             LLMClient::Result result = client->complete(prompt);
-            deliver_async_result(std::move(result), generation);
+            deliver_async_result(std::move(result), generation, taskID);
         });
 
         if (first) {
@@ -342,10 +343,11 @@ bool AgentNode::dispatchAsyncTask(){
 
 //Runs on a pool worker: the ONLY agent state it touches is the mutex-
 //guarded completion deque; everything else belongs to the bus thread.
-void AgentNode::deliver_async_result(LLMClient::Result result, int generation){
+void AgentNode::deliver_async_result(LLMClient::Result result, int generation,
+                                      int taskID){
     {
         std::lock_guard<std::mutex> lock(completionMutex);
-        completions.emplace_back(generation, std::move(result));
+        completions.push_back(Completion{generation, taskID, std::move(result)});
     }
     signal_async_ready();
 }
@@ -356,14 +358,16 @@ void AgentNode::deliver_async_result(LLMClient::Result result, int generation){
 void AgentNode::handle_async_completion(){
     while (true){
         int generation = -1;
+        int discardedTaskID = -1;
         LLMClient::Result result;
         {
             std::lock_guard<std::mutex> lock(completionMutex);
             if (completions.empty()){
                 return;
             }
-            generation = completions.front().first;
-            result = std::move(completions.front().second);
+            generation = completions.front().generation;
+            discardedTaskID = completions.front().taskID;
+            result = std::move(completions.front().result);
             completions.pop_front();
         }
 
@@ -372,10 +376,15 @@ void AgentNode::handle_async_completion(){
             // Fires both when a task was stopped outright and on the
             // ordinary ReplaceTask-mid-flight path, where the stale
             // generation belongs to a prompt that has since been
-            // superseded — not necessarily a "stopped" task.
+            // superseded — not necessarily a "stopped" task. discardedTaskID
+            // is the task this specific result was dispatched for (stamped
+            // at dispatch time), which may differ from currentTaskID if the
+            // agent has already moved on to a later task by the time this
+            // stale result arrives.
             std::cout << getName()
                       << " discarded a stale result (task stopped or "
-                      << "prompt superseded) — result generation "
+                      << "prompt superseded) — discarded task "
+                      << discardedTaskID << ", result generation "
                       << generation << ", current generation "
                       << taskGeneration << ", current task " << currentTaskID
                       << std::endl;

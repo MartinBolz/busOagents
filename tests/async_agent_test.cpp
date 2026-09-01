@@ -110,6 +110,33 @@ private:
     std::vector<CANFrame> results;
 };
 
+// Mirrors src/main.cpp's ShutdownGuard. Declared LAST in a scenario (after
+// every node/observer local), it is destroyed FIRST on any exit from that
+// scenario's scope — including a future early return or an exception, not
+// just today's normal fall-through — guaranteeing pool.shutdown() then
+// bus.stop() run before the scenario's nodes are destroyed. Both calls are
+// idempotent, so a scenario that also calls pool.shutdown()/bus.stop()
+// explicitly mid-test (e.g. Scenario H) is unaffected by the extra call
+// this adds at scope exit.
+//
+// NOT used by Scenario I: that scenario runs pool.shutdown() on its own
+// dedicated thread and joins it before the scope ends, and ThreadPool's
+// contract forbids calling shutdown() concurrently from two threads. Adding
+// this guard there would risk exactly that (guard destructor racing the
+// scenario's own shutdown thread) if a future early exit ever skipped the
+// join — a hazard none of the other scenarios have, since none of them
+// hand shutdown() to a second thread. Scenario I keeps the plain explicit
+// bus.stop() (and relies on its own join, not a guard, for the pool) as a
+// deliberate exception.
+struct ShutdownGuard {
+    ThreadPool& pool;
+    CANBus& bus;
+    ~ShutdownGuard() {
+        pool.shutdown();
+        bus.stop();
+    }
+};
+
 } // namespace
 
 int main() {
@@ -127,6 +154,7 @@ int main() {
         bus.connect_node(&worker);
         bus.connect_node(&human);
         bus.connect_node(&observer);
+        ShutdownGuard guard{pool, bus};
         bus.start();
 
         int task1 = human.new_task(1, "first");
@@ -151,9 +179,6 @@ int main() {
         CHECK(wait_until(
             [&] { return worker.state() == AgentNode::NodeState::Idle; },
             ms(1000)));
-
-        pool.shutdown();
-        bus.stop();
     }
 
     // --- B: a slow agent does not stall the bus for other agents ---
@@ -172,6 +197,7 @@ int main() {
         bus.connect_node(&fastWorker);
         bus.connect_node(&human);
         bus.connect_node(&observer);
+        ShutdownGuard guard{pool, bus};
         bus.start();
 
         human.new_task(1, "slow prompt");
@@ -185,9 +211,6 @@ int main() {
             CHECK(seen.size() == 1 && seen[0].sender == 2);
         }
         CHECK(wait_until([&] { return observer.count() == 2; }, ms(3000)));
-
-        pool.shutdown();
-        bus.stop();
     }
 
     // --- C: emergency stop mid-call discards the in-flight result ---
@@ -202,6 +225,7 @@ int main() {
         bus.connect_node(&worker);
         bus.connect_node(&human);
         bus.connect_node(&observer);
+        ShutdownGuard guard{pool, bus};
         bus.start();
 
         human.new_task(1, "doomed");
@@ -213,9 +237,6 @@ int main() {
             ms(2000)));
         std::this_thread::sleep_for(ms(600));  // give a wrong result time to (not) appear
         CHECK(observer.count() == 0);
-
-        pool.shutdown();
-        bus.stop();
     }
 
     // --- D: async failure emits [error] and the agent recovers ---
@@ -230,6 +251,7 @@ int main() {
         bus.connect_node(&worker);
         bus.connect_node(&human);
         bus.connect_node(&observer);
+        ShutdownGuard guard{pool, bus};
         bus.start();
 
         human.new_task(1, "doomed");
@@ -238,9 +260,6 @@ int main() {
         CHECK(wait_until(
             [&] { return worker.state() == AgentNode::NodeState::Idle; },
             ms(1000)));
-
-        pool.shutdown();
-        bus.stop();
     }
 
     // --- E: non-emergency stop_task during async Working discards the
@@ -256,11 +275,21 @@ int main() {
         bus.connect_node(&worker);
         bus.connect_node(&human);
         bus.connect_node(&observer);
+        ShutdownGuard guard{pool, bus};
         bus.start();
 
         int task1 = human.new_task(1, "first");
         CHECK(wait_until([&] { return slow->calls.load() == 1; }, ms(2000)));
         int task2 = human.new_task(1, "second");  // queues behind task1
+
+        // StopTask (0x010) outranks NewTask (0x100) in arbitration, so
+        // back-to-back sends could otherwise let the stop_task below race
+        // ahead of the second new_task and arbitrate first — which would
+        // leave "task2 was actually queued behind task1" untested on that
+        // ordering. This settle lets the second new_task's frame land and
+        // get arbitrated (queuing behind task1, since the worker is still
+        // Working) before stop_task is even sent.
+        std::this_thread::sleep_for(ms(50));
 
         human.stop_task(1, task1);
 
@@ -281,9 +310,6 @@ int main() {
         CHECK(wait_until(
             [&] { return worker.state() == AgentNode::NodeState::Idle; },
             ms(1000)));
-
-        pool.shutdown();
-        bus.stop();
     }
 
     // --- F: ReplaceTask mid-flight bumps the generation and re-dispatches
@@ -300,6 +326,7 @@ int main() {
         bus.connect_node(&worker);
         bus.connect_node(&human);
         bus.connect_node(&observer);
+        ShutdownGuard guard{pool, bus};
         bus.start();
 
         int task1 = human.new_task(1, "original prompt");
@@ -341,16 +368,65 @@ int main() {
                 CHECK(prompts[1] == "refined prompt");
             }
         }
-
-        pool.shutdown();
-        bus.stop();
     }
 
-    // --- G: dispatch after pool shutdown must not wedge the agent in
+    // --- G: ReplaceTask with the WRONG task ID is ignored — a refinement
+    // addressed to a task the receiver isn't currently working must not
+    // touch whatever task it actually has active. This is the regression
+    // guard for C1: before that fix, replace_task() stamped the frame with
+    // the SENDER's own current task ID instead of the target task's, so a
+    // stale/unrelated ID could silently hijack an in-flight task ---
+    {
+        CANBus bus("AsyncBusG");
+        ThreadPool pool(2);
+        auto slow = std::make_shared<FakeLLMClient>(
+            LLMClient::Result{true, "", ""}, ms(300));  // content unused; see FakeLLMClient
+        AgentNode worker(1, "Worker", slow, &pool);
+        AgentNode human(2, "Human");
+        ResultObserver observer;
+        bus.connect_node(&worker);
+        bus.connect_node(&human);
+        bus.connect_node(&observer);
+        ShutdownGuard guard{pool, bus};
+        bus.start();
+
+        int task1 = human.new_task(1, "original prompt");
+        CHECK(wait_until([&] { return slow->calls.load() == 1; }, ms(2000)));
+
+        human.replace_task(1, task1 + 999, "hijack");  // wrong task id
+
+        std::this_thread::sleep_for(
+            ms(200));  // give a wrongful re-dispatch time to (not) happen
+        CHECK(slow->calls.load() == 1);  // no second dispatch was triggered
+        {
+            auto prompts = slow->prompts();
+            CHECK(prompts.size() == 1);
+            if (!prompts.empty()) {
+                // "hijack" must never reach the model.
+                CHECK(prompts[0] == "original prompt");
+            }
+        }
+
+        // The original task must still complete normally afterward.
+        CHECK(wait_until([&] { return observer.count() == 1; }, ms(3000)));
+        {
+            auto seen = observer.snapshot();
+            CHECK(seen.size() == 1);
+            if (!seen.empty()) {
+                CHECK(seen[0].task_id == task1);
+                CHECK(seen[0].prompt == "answer: original prompt");
+            }
+        }
+        CHECK(wait_until(
+            [&] { return worker.state() == AgentNode::NodeState::Idle; },
+            ms(1000)));
+    }
+
+    // --- H: dispatch after pool shutdown must not wedge the agent in
     // Working forever — the enqueue refusal is reported as an [error]
     // AgentResult and the agent returns to Idle ---
     {
-        CANBus bus("AsyncBusG");
+        CANBus bus("AsyncBusH");
         ThreadPool pool(2);
         auto fake = std::make_shared<FakeLLMClient>(
             LLMClient::Result{true, "should never run", ""}, ms(10));
@@ -360,6 +436,7 @@ int main() {
         bus.connect_node(&worker);
         bus.connect_node(&human);
         bus.connect_node(&observer);
+        ShutdownGuard guard{pool, bus};
         bus.start();
 
         pool.shutdown();  // pool is down; bus keeps running
@@ -379,6 +456,59 @@ int main() {
             [&] { return worker.state() == AgentNode::NodeState::Idle; },
             ms(1000)));
         CHECK(fake->calls.load() == 0);  // the model was never actually called
+    }
+
+    // --- I: ReplaceTask arriving after pool shutdown has begun — asserts
+    // the composed invariant of C2's generation bump and W4's refused
+    // dispatch together: exactly ONE result, never two (the stale original
+    // call must still be discarded), never zero (the agent must not be
+    // stranded in Working) ---
+    {
+        CANBus bus("AsyncBusI");
+        ThreadPool pool(1);
+        auto slow = std::make_shared<FakeLLMClient>(
+            LLMClient::Result{true, "", ""}, ms(1500));  // content unused; see FakeLLMClient
+        AgentNode worker(1, "Worker", slow, &pool);
+        AgentNode human(2, "Human");
+        ResultObserver observer;
+        bus.connect_node(&worker);
+        bus.connect_node(&human);
+        bus.connect_node(&observer);
+        // No ShutdownGuard here — see the comment on ShutdownGuard's
+        // definition for why: this scenario owns shutdown() on its own
+        // thread and joins it explicitly below.
+        bus.start();
+
+        int task1 = human.new_task(1, "original prompt");
+        CHECK(wait_until([&] { return slow->calls.load() == 1; }, ms(2000)));
+
+        // shutdown() blocks until the in-flight 1500ms call returns, so it
+        // must run on its own thread while the ReplaceTask below is sent
+        // from this one — otherwise there is no way to land a ReplaceTask
+        // while shutdown is "in progress but not yet joined."
+        std::thread shutter([&] { pool.shutdown(); });
+        std::this_thread::sleep_for(ms(100));
+
+        human.replace_task(1, task1, "refined prompt");
+
+        // The re-dispatch attempt is refused (pool already stopping).
+        CHECK(wait_until([&] { return observer.count() == 1; }, ms(3000)));
+        {
+            auto seen = observer.snapshot();
+            CHECK(seen.size() == 1);
+            if (!seen.empty()) {
+                CHECK(seen[0].task_id == task1);
+                CHECK(seen[0].prompt.rfind("[error]", 0) == 0);
+            }
+        }
+        CHECK(wait_until(
+            [&] { return worker.state() == AgentNode::NodeState::Idle; },
+            ms(1000)));
+
+        shutter.join();
+        std::this_thread::sleep_for(
+            ms(500));  // give the stale original call's result time to (not) land
+        CHECK(observer.count() == 1);
 
         bus.stop();
     }

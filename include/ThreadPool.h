@@ -19,11 +19,24 @@ Threading contract:
   running on this pool (would cause self-join deadlock).
 
 Shutdown semantics: jobs already running finish; jobs still queued are
-discarded; enqueue() after shutdown returns false and discards the job
-without running it — callers that need to know a job never ran (so they can
-report that back, rather than leaving something waiting on it forever)
-should check the return value. shutdown() must run before any object
-captured by a queued job is destroyed.
+discarded; enqueue() after shutdown() has started returns false and
+discards the job without running it — callers that need to know a job
+never ran (so they can report that back, rather than leaving something
+waiting on it forever) should check the return value. shutdown() must run
+before any object captured by a queued job is destroyed.
+
+IMPORTANT: enqueue() returning true is NOT a promise that the job will run
+to completion — it only means the job was accepted into the queue at that
+moment. A job can be accepted and then still be one of the "queued ones"
+that shutdown() discards moments later, if shutdown() is called (from
+another thread) before a worker picks it up. There is no callback or
+return value telling the caller this happened — the job simply never runs,
+and nothing it would have called (e.g. a result-delivery callback) ever
+fires. This is a real, currently-unguarded gap: a caller whose state
+machine depends on that job's completion (e.g. an agent that goes Working
+and waits for a callback) can be left waiting forever if this exact race
+is hit — generation stamping (see AgentNode) only discards a stale result
+that WAS delivered; it cannot help when nothing is delivered at all.
 */
 class ThreadPool {
 public:
