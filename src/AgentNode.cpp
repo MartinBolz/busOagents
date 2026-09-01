@@ -1,7 +1,6 @@
 #include <string>
 #include <vector>
 #include <iostream>
-#include <queue>
 #include <utility>
 
 #include "../include/CANBus.h"
