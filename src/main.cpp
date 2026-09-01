@@ -142,7 +142,13 @@ int run_llm_demo(std::shared_ptr<const LLMClient> llm) {
     bus.stop();
 
     print_test("TASK LIFECYCLE SUMMARY");
-    for (const AgentNode::FinishedTask& finished : worker.finished_history()) {
+    const std::vector<AgentNode::FinishedTask> history = worker.finished_history();
+    // Prints the count against kDemoTasks even when they match, so a task
+    // lost to one of README's documented shutdown cases shows up as a
+    // visible gap (e.g. "1 of 2") instead of silently omitted rows.
+    std::cout << history.size() << " of " << kDemoTasks
+              << " tasks reached a terminal state" << std::endl;
+    for (const AgentNode::FinishedTask& finished : history) {
         std::cout << "task " << finished.taskID << " -> "
                   << outcome_name(finished.outcome) << std::endl;
     }

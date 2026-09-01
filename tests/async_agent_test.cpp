@@ -513,6 +513,19 @@ int main() {
                 CHECK(prompts[1] == "refined prompt");
             }
         }
+        {
+            // The ledger half of the replace-then-succeed path: ReplaceTask
+            // refines under the SAME task ID rather than creating a new
+            // one, so exactly ONE history entry — Completed — is recorded
+            // for task1, not two and not Failed for the discarded first
+            // call (Scenario I is the sibling case: replace-then-refused).
+            auto history = worker.finished_history();
+            CHECK(history.size() == 1);
+            if (!history.empty()) {
+                CHECK(history[0].taskID == task1);
+                CHECK(history[0].outcome == AgentNode::TaskOutcome::Completed);
+            }
+        }
     }
 
     // --- G: ReplaceTask with the WRONG task ID is ignored — a refinement

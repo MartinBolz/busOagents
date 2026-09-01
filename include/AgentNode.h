@@ -66,6 +66,14 @@ public:
     NodeState state() const;
 
     // Terminal outcome of a task this agent finished with, in finish order.
+    //   Completed — the task ran and returned a result.
+    //   Failed    — the model call errored, or the task was abandoned
+    //               undispatched at pool shutdown (both are executed-path
+    //               failures — the task was at least attempted).
+    //   Stopped   — an explicit stop_task or an emergency stop hit the
+    //               task while it was active.
+    //   Cancelled — the task was removed from the queue before it ever
+    //               started (explicit stop_task or emergency stop).
     enum class TaskOutcome { Completed, Failed, Stopped, Cancelled };
     struct FinishedTask {
         int taskID;

@@ -96,14 +96,19 @@ void AgentNode::handle_emergency_stop(const CANFrame& frame){
         return;
     }
     
-    std::cout << getName()
-    << " Emergency Stopped Exececution "
-    << currentTaskID << std::endl;
-
-    // Checked BEFORE currentState flips to Stopping below, so this reflects
-    // whether a real task was actually active — an idle agent hit by a
-    // broadcast emergency stop has nothing to report or record.
+    // The Working-check's print and the state transition both live inside
+    // this guard now — an idle agent hit by a broadcast emergency stop has
+    // no active task to report, record, or transition through Stopping
+    // for. currentState = Stopping brackets the emission below the same
+    // way handle_stop_task's does (state flips, THEN the print/emit/record
+    // that describe what's being stopped), so it's live state for the
+    // window between here and resetAgent() below, not the dead
+    // immediately-overwritten assignment this used to be.
     if (currentState == NodeState::Working) {
+        std::cout << getName()
+        << " Emergency Stopped Exececution "
+        << currentTaskID << std::endl;
+        currentState = NodeState::Stopping;
         if (llm) {
             create_frame(currentTaskSender, CANFrame::MsgType::AgentResult,
                          currentTaskID, "[error] task stopped before completion");
@@ -126,7 +131,6 @@ void AgentNode::handle_emergency_stop(const CANFrame& frame){
         recordOutcome(cancelledID, TaskOutcome::Cancelled);
     }
 
-    currentState = NodeState::Stopping;
     // Queue was already drained (with notification) above; resetAgent()
     // only needs to clear the active-task fields and bump the generation.
     resetAgent();
