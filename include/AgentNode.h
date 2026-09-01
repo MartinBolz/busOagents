@@ -2,11 +2,26 @@
 #define AGENTNODE_H
 
 #include "CANNode.h"
+#include "LLMClient.h"
+#include <atomic>
+#include <deque>
+#include <memory>
+#include <mutex>
 #include <queue>
+#include <utility>
+
+class ThreadPool;
 
 class AgentNode : public CANNode {
 public:
-    AgentNode(int id, const std::string& name);
+    // llm may be null: the agent then routes and queues tasks but does not
+    // execute them (offline mode — used by the stress test and old demo).
+    // pool may be null: with an llm but no pool, execution is synchronous
+    // (v1 behavior). With both, the model call runs on a pool worker and
+    // the bus thread stays free.
+    AgentNode(int id, const std::string& name,
+              std::shared_ptr<const LLMClient> llm = nullptr,
+              ThreadPool* pool = nullptr);
 
     // Creates and submits a NewTask frame for another agent.
     // target: ID of the agent receiving the task.
@@ -27,11 +42,13 @@ public:
 
     
 
-    //tell a target to update a task's prompt, not to pivot to a different task.
-    // Updates the prompt of the target agent's active task without
-    // assigning a new task ID.
+    // Tells a target agent to refine its active task's prompt without
+    // pivoting to a different task. taskID identifies which of the
+    // target's tasks this refines (mirrors stop_task's signature); the
+    // target ignores the request if taskID is not its current task.
     void replace_task(
         int target,
+        int taskID,
         const std::string& prompt
     );
 
@@ -43,12 +60,26 @@ public:
 		Completed //current task completed waiting next task
 	};
 
-
+    // Current lifecycle state, exposed for tests and monitoring.
+    NodeState state() const;
 
 private:
-    //this is not implemented but it will change the nodes state
-    //probably also will reset the agent
-    //and send a frame to the assigner of the task with a report message
+    // Runs the active task through the LLM, reports the result to the
+    // task's sender, then completes and iteratively drains the queue.
+    void executeCurrentTask();
+
+    // Moves the agent from Idle to Working on the task carried by the frame.
+    void startTask(const CANFrame& frame);
+
+    std::shared_ptr<const LLMClient> llm;
+
+    // bus thread only (tick/sync mode: main thread)
+    // Who assigned the active task; AgentResult frames go back to them.
+    int currentTaskSender = -1;
+
+    // Logs completion and resets the agent; the result frame for the
+    // just-finished task is emitted by the caller, executeCurrentTask,
+    // which also drives the next queued task.
     void completeCurrentTask();
 
     //these handles are for reacting to a frame and to are dispatched by process frame!
@@ -68,8 +99,8 @@ private:
     //returns the nextTaskId by incrementing when a new task is called
     int nextTask();
 
-    //not implemented yet
-    //this is ran after a stopping event or when a completed event happens
+    // Pops the next queued task and begins it when the agent is idle;
+    // run after a stopping event or when a completed event happens.
     void runNextTask();
 
     //this resets the agent to the default keeps its taskQueue
@@ -78,20 +109,77 @@ private:
     //this resets the agent to the default with empty taskQueue only called my emergency stop
     void emegencyResetAgent();
 
+    // Hands the active task to the worker pool; the completion returns on
+    // the bus thread via handle_async_completion(). Returns whether the
+    // task active at entry was accepted by the pool (false means the pool
+    // has started shutting down). Iterative, not recursive: on a refusal
+    // it also drains any queued tasks itself (see the definition) instead
+    // of going through resetAgent() -> runNextTask() -> handle_new_task(),
+    // which would grow the stack by one frame per queued task.
+    bool dispatchAsyncTask();
+
+    // Worker-thread side: parks the finished result and pokes the bus.
+    // taskID is the task this call was dispatched for, stamped at dispatch
+    // time (see dispatchAsyncTask()) — carried through so a discard log in
+    // handle_async_completion() can name the task a thrown-away result
+    // belonged to, even after currentTaskID has already moved on.
+    void deliver_async_result(LLMClient::Result result, int generation,
+                               int taskID);
+
+    // Bus-thread side: consumes parked results, reports them to the
+    // requester, and starts the next queued task.
+    void handle_async_completion() override;
+
+    // Non-owning; outlives this agent's in-flight jobs by the shutdown
+    // order rule: pool.shutdown() runs before agents are destroyed.
+    ThreadPool* pool = nullptr;
+
+    // bus thread only (tick/sync mode: main thread)
+    // Bumped by resetAgent() on the bus thread; a completion stamped with
+    // an older generation belongs to a stopped task and is discarded.
+    int taskGeneration = 0;
+
+    // Guards `completions` — the only agent state a worker thread touches.
+    std::mutex completionMutex;
+
+    // One parked result per finished worker call, in delivery order.
+    struct Completion {
+        int generation;
+        int taskID;
+        LLMClient::Result result;
+    };
+    std::deque<Completion> completions;
+
     //used for keeping state
-    NodeState currentState = NodeState::Idle;
+    std::atomic<NodeState> currentState{NodeState::Idle};
 
-    //currentTaskID gets assigned when it receives a task
-    int currentTaskID = -1;
+    // currentTaskID gets assigned when it receives a task. Every current
+    // reader (myTaskID(), used only from handle_stop_task/handle_replace_task)
+    // runs on the bus thread, same as the writers (startTask/resetAgent) —
+    // replace_task() no longer reads it cross-thread since it now takes an
+    // explicit taskID parameter instead of calling myTaskID() on the
+    // sender. Kept atomic anyway, deliberately mirroring currentState: it
+    // costs nothing here, and it means a future public accessor (e.g. an
+    // external "what task is this agent on" query) stays safe by
+    // construction instead of silently reintroducing the same race.
+    std::atomic<int> currentTaskID{-1};
 
+    // bus thread only (tick/sync mode: main thread)
     std::string currentPrompt = "";
 
+    // Caller-thread-owned (whichever thread calls new_task()), NOT the bus
+    // thread: nextTask() reads and increments it directly, before the
+    // resulting frame ever reaches the bus. A node whose new_task() is
+    // invoked from more than one thread concurrently would need this
+    // atomic; today every AgentNode's new_task() calls come from a single
+    // thread.
     //this gets incremented when a new_task is called
     int next_task_id = 0;
 
-    
+    // bus thread only (tick/sync mode: main thread)
     std::queue<CANFrame> taskqueue;
 
+    // bus thread only (tick/sync mode: main thread)
     //this vector stores all the messages from the bus that were processed by the Agent
 	std::vector<CANFrame> logProcessedMsgQueue;
 

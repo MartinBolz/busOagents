@@ -1,10 +1,18 @@
 #include <iostream>
 #include <chrono>
 #include <string>
+#include <cstdlib>
+#include <memory>
+#include <atomic>
+#include <csignal>
+#include <thread>
 
 #include "../include/CANBus.h"
 #include "../include/AgentNode.h"
 #include "../include/LoggerNode.h"
+#include "../include/LLMConfig.h"
+#include "../include/LLMClient.h"
+#include "../include/ThreadPool.h"
 
 void run_bus_cycle(CANBus& bus) {
     // Tick 1: arbitrate and broadcast one frame.
@@ -20,7 +28,112 @@ void print_test(const std::string& testName) {
     std::cout << "========================================\n";
 }
 
+namespace {
+std::atomic<bool> g_interrupted{false};
+}
+
+extern "C" void handle_sigint(int){
+    g_interrupted.store(true);
+}
+
+// Sees every frame on the bus; flips when the demo's result is delivered,
+// so the wait loop below cannot miss a fast Working->Idle transition.
+class DemoResultWatcher : public CANNode {
+public:
+    DemoResultWatcher() : CANNode(998, "ResultWatcher") {}
+
+    void receive_frame(const CANFrame& frame) override {
+        if (frame.identifier == CANFrame::MsgType::AgentResult) {
+            gotResult.store(true);
+        }
+    }
+
+    std::atomic<bool> gotResult{false};
+};
+
+// Runs when LLM_BASE_URL/LLM_MODEL are configured: the always-on bus
+// thread routes one real task end to end — no manual tick() anywhere.
+// Ctrl-C stops the demo cleanly at any point.
+int run_llm_demo(std::shared_ptr<const LLMClient> llm) {
+    std::signal(SIGINT, handle_sigint);
+
+    CANBus bus("LiveBus");
+    ThreadPool pool(2);
+
+    AgentNode worker(1, "Worker Agent", llm, &pool);
+    AgentNode human(2, "Human User");
+    LoggerNode logger(100, "Logger");
+    DemoResultWatcher watcher;
+
+    bus.connect_node(&worker);
+    bus.connect_node(&human);
+    bus.connect_node(&logger);
+    bus.connect_node(&watcher);
+
+    // Declared last so it is destroyed FIRST on unwind: guarantees
+    // pool.shutdown() then bus.stop() run before worker/human/logger/
+    // watcher are destroyed no matter how this function exits (today that's
+    // always the fall-through below, but an exception or a future early
+    // return would otherwise destroy the nodes while jobs captured on the
+    // pool, or the bus thread, still reference them). Both calls are
+    // idempotent, so the explicit calls at the end of the normal path are
+    // harmless double-calls, not bugs.
+    struct ShutdownGuard {
+        ThreadPool& pool;
+        CANBus& bus;
+        ~ShutdownGuard() {
+            pool.shutdown();
+            bus.stop();
+        }
+    } shutdownGuard{pool, bus};
+
+    print_test("LIVE LLM DEMO: ALWAYS-ON BUS, ONE TASK (CTRL-C TO STOP)");
+
+    bus.start();
+    human.new_task(
+        worker.getID(),
+        "In one short sentence, say something interesting about beer."
+    );
+
+    // Wait for the worker to pick the task up and finish it (or Ctrl-C /
+    // a 90s safety deadline, comfortably above any configured timeout).
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(90);
+    while (!g_interrupted.load() && !watcher.gotResult.load() &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    // Let the result frame reach the requester before shutting down.
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+    std::cout << "shutting down (waiting for any in-flight model call)..."
+              << std::endl;
+    // pool.shutdown() below blocks until any in-flight call returns (up to
+    // LLM_TIMEOUT_MS) — restore the default SIGINT handler now so a second
+    // Ctrl-C during that wait actually aborts the process, instead of
+    // being swallowed by handle_sigint() with no effect until the join
+    // that's already in progress finishes on its own.
+    std::signal(SIGINT, SIG_DFL);
+    pool.shutdown();
+    bus.stop();
+
+    print_test("LIVE DEMO COMPLETE");
+    return 0;
+}
+
 int main() {
+    LLMConfigResult llmConfig = load_llm_config_from_env();
+    if (!llmConfig.error.empty()) {
+        std::cerr << "LLM configuration error: " << llmConfig.error << '\n'
+                  << "Set LLM_BASE_URL and LLM_MODEL together, or unset both "
+                  << "to run the offline demo.\n";
+        return 1;
+    }
+    if (llmConfig.config) {
+        auto llm = std::make_shared<const LLMClient>(*llmConfig.config);
+        return run_llm_demo(llm);
+    }
+
     CANBus bus("MainBus");
 
     AgentNode agent1(1, "Agent One");
@@ -86,6 +199,7 @@ int main() {
 
     human.replace_task(
         agent1.getID(),
+        agent1TaskID,
         "Focus specifically on the history of beer brewing."
     );
 
@@ -106,6 +220,7 @@ int main() {
 
     agent1.replace_task(
         agent2.getID(),
+        agent2TaskID,
         "Give a short explanation of yeast's role in fermentation."
     );
 

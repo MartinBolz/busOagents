@@ -44,3 +44,33 @@ This throughput drastically outpaces the physical limitations of real-world auto
 Because targets are designated by abstract Integer IDs rather than memory pointers, the system is fully decoupled. Future iterations can replace the local `CANBus` with a Network Broker (like MQTT or Redis), allowing nodes to exist on entirely different computers. 
 
 For example, a low-power machine (like a Raspberry Pi) can run the C++ orchestration bus, while distributing computational tasks via HTTP to a MacBook Air running an 8-Billion parameter LLM and a Gaming PC running a fast 7-Billion parameter LLM.
+
+## 7. Running with a real LLM
+The bus executes tasks against any OpenAI-compatible chat completions
+endpoint. Configure it entirely through environment variables — the same
+binary works with local open-source models and hosted foundation APIs:
+
+    # local Ollama
+    export LLM_BASE_URL=http://localhost:11434/v1
+    export LLM_MODEL=llama3.1:8b
+    make run
+
+    # hosted OpenAI
+    export LLM_BASE_URL=https://api.openai.com/v1
+    export LLM_MODEL=gpt-4o-mini
+    export LLM_API_KEY=sk-...
+    make run
+
+With the variables unset, `make run` executes the original offline routing
+demo. See `.env.example` for more provider examples. Building requires
+libcurl (preinstalled on macOS; `apt install libcurl4-openssl-dev` on
+Debian/Ubuntu).
+
+In live mode the bus runs as an always-on background thread — no manual
+stepping — and model calls execute on a small worker pool, so a slow or
+hung endpoint never blocks message routing (an emergency stop issued while
+a call is in flight abandons the task: its result is discarded when the
+call finally returns, but the worker stays occupied with that call until
+it completes or `LLM_TIMEOUT_MS` elapses). Ctrl-C shuts the demo down
+cleanly. Run `make tsan` to execute the threaded test suite under
+ThreadSanitizer.
