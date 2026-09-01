@@ -193,6 +193,7 @@ int main() {
 
     human.replace_task(
         agent1.getID(),
+        agent1TaskID,
         "Focus specifically on the history of beer brewing."
     );
 
@@ -213,6 +214,7 @@ int main() {
 
     agent1.replace_task(
         agent2.getID(),
+        agent2TaskID,
         "Give a short explanation of yeast's role in fermentation."
     );
 

@@ -39,6 +39,16 @@ bool wait_until(Pred pred, std::chrono::milliseconds limit) {
 // task and need to tell those separate calls apart. `prompts` records every
 // prompt passed to complete(), in call order — it runs on worker threads,
 // so access is guarded by a mutex.
+//
+// On success (`canned.ok == true`) complete() ALWAYS returns
+// "answer: " + prompt — the constructor's `canned.content` is not used for
+// a successful result. This makes the delivered content itself prove which
+// call's result landed, which matters for a test (Scenario F) that must
+// tell a stale in-flight call's result apart from a fresh one's: a fixed
+// canned string would pass even if the wrong call's result were the one
+// delivered. On failure (`canned.ok == false`) complete() returns `canned`
+// unchanged — AgentNode reports `canned.error`, not `canned.content`, on
+// failure, so there is nothing to make prompt-dependent there.
 class FakeLLMClient : public LLMClient {
 public:
     FakeLLMClient(Result canned, std::chrono::milliseconds delay)
@@ -53,7 +63,10 @@ public:
             prompts_.push_back(prompt);
         }
         std::this_thread::sleep_for(delay_);
-        return canned_;
+        if (!canned_.ok) {
+            return canned_;
+        }
+        return Result{true, "answer: " + prompt, ""};
     }
 
     std::vector<std::string> prompts() const {
@@ -107,7 +120,7 @@ int main() {
         CANBus bus("AsyncBusA");
         ThreadPool pool(2);
         auto fake = std::make_shared<FakeLLMClient>(
-            LLMClient::Result{true, "canned response", ""}, ms(30));
+            LLMClient::Result{true, "", ""}, ms(30));  // content unused; see FakeLLMClient
         AgentNode worker(1, "Worker", fake, &pool);
         AgentNode human(2, "Human");
         ResultObserver observer;
@@ -125,9 +138,13 @@ int main() {
         for (const CANFrame& frame : observer.snapshot()) {
             CHECK(frame.target_id == 2);
             CHECK(frame.sender == 1);
-            CHECK(frame.prompt == "canned response");
-            if (frame.task_id == task1) sawTask1 = true;
-            if (frame.task_id == task2) sawTask2 = true;
+            if (frame.task_id == task1) {
+                sawTask1 = true;
+                CHECK(frame.prompt == "answer: first");
+            } else if (frame.task_id == task2) {
+                sawTask2 = true;
+                CHECK(frame.prompt == "answer: second");
+            }
         }
         CHECK(sawTask1);
         CHECK(sawTask2);
@@ -144,9 +161,9 @@ int main() {
         CANBus bus("AsyncBusB");
         ThreadPool pool(2);
         auto slow = std::make_shared<FakeLLMClient>(
-            LLMClient::Result{true, "slow done", ""}, ms(600));
+            LLMClient::Result{true, "", ""}, ms(600));  // content unused; see FakeLLMClient
         auto fast = std::make_shared<FakeLLMClient>(
-            LLMClient::Result{true, "fast done", ""}, ms(0));
+            LLMClient::Result{true, "", ""}, ms(0));  // content unused; see FakeLLMClient
         AgentNode slowWorker(1, "SlowWorker", slow, &pool);
         AgentNode fastWorker(2, "FastWorker", fast, &pool);
         AgentNode human(3, "Human");
@@ -178,7 +195,7 @@ int main() {
         CANBus bus("AsyncBusC");
         ThreadPool pool(2);
         auto slow = std::make_shared<FakeLLMClient>(
-            LLMClient::Result{true, "too late", ""}, ms(300));
+            LLMClient::Result{true, "", ""}, ms(300));  // content unused; see FakeLLMClient
         AgentNode worker(1, "Worker", slow, &pool);
         AgentNode human(2, "Human");
         ResultObserver observer;
@@ -232,7 +249,7 @@ int main() {
         CANBus bus("AsyncBusE");
         ThreadPool pool(2);
         auto slow = std::make_shared<FakeLLMClient>(
-            LLMClient::Result{true, "done", ""}, ms(300));
+            LLMClient::Result{true, "", ""}, ms(300));  // content unused; see FakeLLMClient
         AgentNode worker(1, "Worker", slow, &pool);
         AgentNode human(2, "Human");
         ResultObserver observer;
@@ -276,7 +293,7 @@ int main() {
         CANBus bus("AsyncBusF");
         ThreadPool pool(2);
         auto slow = std::make_shared<FakeLLMClient>(
-            LLMClient::Result{true, "done", ""}, ms(300));
+            LLMClient::Result{true, "", ""}, ms(300));  // content unused; see FakeLLMClient
         AgentNode worker(1, "Worker", slow, &pool);
         AgentNode human(2, "Human");
         ResultObserver observer;
@@ -288,7 +305,7 @@ int main() {
         int task1 = human.new_task(1, "original prompt");
         CHECK(wait_until([&] { return slow->calls.load() == 1; }, ms(2000)));
 
-        human.replace_task(1, "refined prompt");
+        human.replace_task(1, task1, "refined prompt");
 
         // The refine must trigger a second dispatch (the stale first call
         // is left to finish and be discarded).
@@ -304,7 +321,13 @@ int main() {
             CHECK(seen.size() == 1);
             if (!seen.empty()) {
                 CHECK(seen[0].task_id == task1);
-                CHECK(seen[0].prompt == "done");
+                // The fake echoes its prompt into the answer, so this
+                // proves the SECOND (refined-prompt) call's result is what
+                // landed, not the stale first call's — a content-blind
+                // assertion (e.g. a fixed canned string) would pass even
+                // if the wrong call's result were delivered, which is
+                // exactly the bug this scenario guards against.
+                CHECK(seen[0].prompt == "answer: refined prompt");
             }
         }
         CHECK(wait_until(

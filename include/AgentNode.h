@@ -42,11 +42,13 @@ public:
 
     
 
-    //tell a target to update a task's prompt, not to pivot to a different task.
-    // Updates the prompt of the target agent's active task without
-    // assigning a new task ID.
+    // Tells a target agent to refine its active task's prompt without
+    // pivoting to a different task. taskID identifies which of the
+    // target's tasks this refines (mirrors stop_task's signature); the
+    // target ignores the request if taskID is not its current task.
     void replace_task(
         int target,
+        int taskID,
         const std::string& prompt
     );
 
@@ -108,8 +110,13 @@ private:
     void emegencyResetAgent();
 
     // Hands the active task to the worker pool; the completion returns on
-    // the bus thread via handle_async_completion().
-    void dispatchAsyncTask();
+    // the bus thread via handle_async_completion(). Returns whether the
+    // task active at entry was accepted by the pool (false means the pool
+    // has started shutting down). Iterative, not recursive: on a refusal
+    // it also drains any queued tasks itself (see the definition) instead
+    // of going through resetAgent() -> runNextTask() -> handle_new_task(),
+    // which would grow the stack by one frame per queued task.
+    bool dispatchAsyncTask();
 
     // Worker-thread side: parks the finished result and pokes the bus.
     void deliver_async_result(LLMClient::Result result, int generation);
@@ -143,6 +150,12 @@ private:
     // bus thread only (tick/sync mode: main thread)
     std::string currentPrompt = "";
 
+    // Caller-thread-owned (whichever thread calls new_task()), NOT the bus
+    // thread: nextTask() reads and increments it directly, before the
+    // resulting frame ever reaches the bus. A node whose new_task() is
+    // invoked from more than one thread concurrently would need this
+    // atomic; today every AgentNode's new_task() calls come from a single
+    // thread.
     //this gets incremented when a new_task is called
     int next_task_id = 0;
 

@@ -152,8 +152,12 @@ void AgentNode::handle_stop_task(const CANFrame& frame){
 
 //this sends a message to a target on the bus to replace its current prompt
 //replace task is only used to refine a prompt, not to pivot to a new task so it will keep the same taskID
-void AgentNode::replace_task(int target, const std::string& prompt) {
-    CANFrame frame(target, CANFrame::MsgType::ReplaceTask, getID(), myTaskID(), prompt);
+//taskID must be the task this refines (like stop_task) — the SENDER's own
+//current task is a different task entirely and must never be substituted
+//for it (that was the bug: a stale sender ID collided with an unrelated
+//in-flight task on the target and clobbered it).
+void AgentNode::replace_task(int target, int taskID, const std::string& prompt) {
+    CANFrame frame(target, CANFrame::MsgType::ReplaceTask, getID(), taskID, prompt);
     request_transmission(frame);
 }
 
@@ -162,15 +166,23 @@ void AgentNode::handle_replace_task(const CANFrame &frame){
         return;
     }
 
+    //dont refine a task that isn't my current one — a refinement meant for
+    //an already-completed task must not be applied to whatever task I
+    //picked up next.
+    if (frame.task_id != myTaskID()){
+        return;
+    }
+
     if (currentState != NodeState::Working) {
         return;
     }
-    
+
     currentState = NodeState::Working;
 
     std::cout << getName() << " old prompt was: " << currentPrompt;
 
     currentPrompt = frame.prompt;
+    const std::string refinedPrompt = currentPrompt;
 
     if (llm && pool) {
         // A call for the old prompt may already be in flight on a worker.
@@ -180,16 +192,32 @@ void AgentNode::handle_replace_task(const CANFrame &frame){
         // the SAME currentTaskID — ReplaceTask refines, it does not
         // create a new task.
         ++taskGeneration;
-        dispatchAsyncTask();
-        std::cout << getName()
-        << ":: Prompt refined to;  "
-        << currentPrompt << ", re-dispatched" << std::endl;
+        const bool redispatched = dispatchAsyncTask();
+        // dispatchAsyncTask() may have reset the agent (pool refused the
+        // enqueue) before returning, which clears currentPrompt — log from
+        // refinedPrompt, captured above, so this is accurate either way.
+        if (redispatched) {
+            std::cout << getName()
+            << ":: Prompt refined to;  "
+            << refinedPrompt << ", re-dispatched" << std::endl;
+        } else {
+            std::cout << getName()
+            << ":: Prompt refined to;  "
+            << refinedPrompt
+            << ", but the agent is shutting down; task abandoned"
+            << std::endl;
+        }
     } else {
-        // Sync mode has no interleaving window: executeCurrentTask() only
-        // reads currentPrompt at the top of its next loop iteration.
+        // Reachable only in offline mode (no llm at all — the prompt is
+        // stored but never executed). In sync mode (llm without pool) the
+        // handler can never observe Working here: handle_new_task() runs
+        // executeCurrentTask() to completion synchronously, so by the time
+        // any later frame — including this ReplaceTask — is processed, the
+        // agent has already drained back to Idle and the guard above would
+        // already have returned.
         std::cout << getName()
         << ":: Prompt refined to;  "
-        << currentPrompt << std::endl;
+        << refinedPrompt << std::endl;
     }
 }
 
@@ -259,26 +287,56 @@ void AgentNode::executeCurrentTask() {
 
 //Hands the active task to the worker pool and returns at once; the bus
 //thread stays free while the model call runs. The generation stamp lets a
-//stop that lands mid-call invalidate the result.
-void AgentNode::dispatchAsyncTask(){
-    const int generation = taskGeneration;
-    const std::string prompt = currentPrompt;
-    const std::shared_ptr<const LLMClient> client = llm;
-    const bool queued = pool->enqueue([this, client, prompt, generation]{
-        LLMClient::Result result = client->complete(prompt);
-        deliver_async_result(std::move(result), generation);
-    });
+//stop that lands mid-call invalidate the result. Returns whether the task
+//active at entry (before any refusal-driven draining below) was accepted.
+//
+//Iterative, not recursive: if the pool has started shutting down, every
+//task still queued is drained by this same loop instead of bouncing
+//through resetAgent() -> runNextTask() -> handle_new_task() ->
+//dispatchAsyncTask(), which would grow the stack by one frame per queued
+//task — the same hazard executeCurrentTask()'s own comment calls out for
+//the sync path.
+bool AgentNode::dispatchAsyncTask(){
+    bool firstTaskQueued = false;
+    bool first = true;
 
-    if (!queued) {
+    while (true) {
+        const int generation = taskGeneration;
+        const std::string prompt = currentPrompt;
+        const std::shared_ptr<const LLMClient> client = llm;
+        const bool queued = pool->enqueue([this, client, prompt, generation]{
+            LLMClient::Result result = client->complete(prompt);
+            deliver_async_result(std::move(result), generation);
+        });
+
+        if (first) {
+            firstTaskQueued = queued;
+            first = false;
+        }
+
+        if (queued) {
+            return firstTaskQueued;
+        }
+
         // The pool has started shutting down: nothing will ever complete
-        // this task, so it must not stay parked in Working forever.
+        // this task, so it must not stay parked in Working forever. This
+        // is accurate whether or not an earlier call for this same task
+        // already ran (e.g. a ReplaceTask re-dispatch) — either way, no
+        // result is now coming.
         std::cout << getName() << " task " << currentTaskID
-                  << " not executed: agent shutting down" << std::endl;
+                  << " abandoned: agent shutting down" << std::endl;
         create_frame(currentTaskSender, CANFrame::MsgType::AgentResult,
                      currentTaskID,
-                     "[error] agent shutting down; task not executed");
+                     "[error] agent shutting down; task abandoned without a result");
         resetAgent();
-        runNextTask();
+
+        if (taskqueue.empty()) {
+            return firstTaskQueued;
+        }
+        CANFrame nextFrame = taskqueue.front();
+        taskqueue.pop();
+        startTask(nextFrame);
+        // Loop back and try to enqueue this next task.
     }
 }
 
@@ -311,8 +369,16 @@ void AgentNode::handle_async_completion(){
 
         if (generation != taskGeneration ||
             currentState != NodeState::Working){
+            // Fires both when a task was stopped outright and on the
+            // ordinary ReplaceTask-mid-flight path, where the stale
+            // generation belongs to a prompt that has since been
+            // superseded — not necessarily a "stopped" task.
             std::cout << getName()
-                      << " discarded a result for a stopped task" << std::endl;
+                      << " discarded a stale result (task stopped or "
+                      << "prompt superseded) — result generation "
+                      << generation << ", current generation "
+                      << taskGeneration << ", current task " << currentTaskID
+                      << std::endl;
             continue;
         }
 

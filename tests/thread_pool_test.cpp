@@ -31,7 +31,8 @@ int main() {
     {
         ThreadPool pool(2);
         std::atomic<int> ran{0};
-        for (int i = 0; i < 8; ++i) pool.enqueue([&] { ++ran; });
+        CHECK(pool.enqueue([&] { ++ran; }));  // asserts the accepted/true contract
+        for (int i = 1; i < 8; ++i) pool.enqueue([&] { ++ran; });
         CHECK(wait_until([&] { return ran.load() == 8; },
                          std::chrono::milliseconds(2000)));
     }
@@ -68,8 +69,8 @@ int main() {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));  // worker is inside job 1
         pool.shutdown();
         CHECK(ran.load() == 1);
-        pool.shutdown();               // idempotent
-        pool.enqueue([&] { ++ran; });  // discarded, no crash
+        pool.shutdown();  // idempotent
+        CHECK(pool.enqueue([&] { ++ran; }) == false);  // discarded, no crash
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         CHECK(ran.load() == 1);
     }

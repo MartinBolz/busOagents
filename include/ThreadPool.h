@@ -19,8 +19,11 @@ Threading contract:
   running on this pool (would cause self-join deadlock).
 
 Shutdown semantics: jobs already running finish; jobs still queued are
-discarded; enqueue() after shutdown is a silent no-op. shutdown() must run
-before any object captured by a queued job is destroyed.
+discarded; enqueue() after shutdown returns false and discards the job
+without running it — callers that need to know a job never ran (so they can
+report that back, rather than leaving something waiting on it forever)
+should check the return value. shutdown() must run before any object
+captured by a queued job is destroyed.
 */
 class ThreadPool {
 public:
